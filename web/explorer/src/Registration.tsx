@@ -2,7 +2,7 @@ import type {RegistrationEvent, RegistrationObservation} from "./api";
 import {Grid} from "./ui";
 
 function Events({events, empty}: {events: RegistrationEvent[]; empty: string}) {
-  return <Grid headers={["Event","Date"]} empty={empty} rows={events.map(e => [e.action,e.date])}/>;
+  return <Grid id="registration-events" headers={["Event","Date"]} empty={empty} rows={events.map(e => [e.action,e.date])}/>;
 }
 
 function Observation({observation}: {observation: RegistrationObservation}) {
@@ -34,9 +34,9 @@ function Observation({observation}: {observation: RegistrationObservation}) {
         <div><dt>Delegation signed</dt><dd>{result.secure_dns.delegation_signed === null ? "Not reported" : String(result.secure_dns.delegation_signed)}</dd></div>
         <div><dt>Maximum signature lifetime (seconds)</dt><dd>{result.secure_dns.max_sig_life ?? "Not reported"}</dd></div>
       </dl>
-      <Grid headers={["Key tag","Algorithm","Digest type","Digest"]} empty="No DS data was reported."
+      <Grid id="registration-ds" headers={["Key tag","Algorithm","Digest type","Digest"]} empty="No DS data was reported."
         rows={result.secure_dns.ds_data.map(d => [d.key_tag,d.algorithm,d.digest_type,<span className="wrap">{d.digest}</span>])}/>
-      <Grid headers={["Flags","Protocol","Algorithm","Public key"]} empty="No DNSKEY data was reported."
+      <Grid id="registration-dnskey" headers={["Flags","Protocol","Algorithm","Public key"]} empty="No DNSKEY data was reported."
         rows={result.secure_dns.key_data.map(d => [d.flags,d.protocol,d.algorithm,<span className="wrap">{d.public_key}</span>])}/>
     </> : <p className="empty">No DNSSEC registration data was reported.</p>}
     <h4>Registrar</h4>
@@ -52,7 +52,7 @@ function Observation({observation}: {observation: RegistrationObservation}) {
         IANA bootstrap {result.bootstrap_cached ? "reused" : "not reused"}
         {result.bootstrap_fetched_at && <> · fetched {result.bootstrap_fetched_at}</>}
         {result.bootstrap_sha256 && <> · SHA-256 {result.bootstrap_sha256}</>}.</p>
-      <Grid headers={["Stage","HTTP status","Retry-After"]} empty="No HTTP response was recorded."
+      <Grid id="registration-http" headers={["Stage","HTTP status","Retry-After"]} empty="No HTTP response was recorded."
         rows={result.http_observations.map(o => [o.stage,o.status_code,o.retry_after])}/>
     </details>
   </section>;

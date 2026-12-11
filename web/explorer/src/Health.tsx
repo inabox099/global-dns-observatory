@@ -1,13 +1,11 @@
 import type {Detail} from "./api";
 import {GROUPS, HEALTH_LABELS, SCORE_FORMULA, specification, type HealthCheck, type HealthScore, type HealthStatus} from "./health";
-import {Grid} from "./ui";
+import {Grid, matches} from "./ui";
 
 export const STATUSES: HealthStatus[] = ["fail", "warning", "inconclusive", "pass", "not_tested"];
-export interface TestFilter {statuses: HealthStatus[]; group: string | null}
-export const DEFAULT_FILTER: TestFilter = {statuses: ["fail", "warning", "inconclusive", "pass"], group: null};
 
 function CheckTable({checks}: {checks: HealthCheck[]}) {
-  return <Grid headers={["Related test", "Observation", "Status", "Finding and evidence"]} empty=""
+  return <Grid id="health-tests" headers={["Related test", "Observation", "Status", "Finding and evidence"]} empty=""
     rows={checks.map(c => [
       <a href={specification(c.id)} target="_blank" rel="noreferrer">{c.id}</a>,
       c.title,
@@ -24,14 +22,16 @@ export function ScoreBadge({score, large}: {score: HealthScore; large?: boolean}
   </div>;
 }
 
-export function Tests({data, filter, setFilter}: {data: Detail; filter: TestFilter; setFilter: (f: TestFilter) => void}) {
+export function Tests({data, query, setQuery}: {data: Detail; query: string; setQuery: (query: string) => void}) {
   const report = data.health;
   if (!report) return <p role="status">Health checks are not available for this snapshot.</p>;
-  const inGroup = report.checks.filter(c => !filter.group || c.group === filter.group);
-  const shown = inGroup.filter(c => filter.statuses.includes(c.status));
+  const q = query.trim().toLowerCase();
+  const status = STATUSES.find(s => HEALTH_LABELS[s].toLowerCase() === q);
+  const category = GROUPS.find(g => g.toLowerCase() === q);
+  const shown = report.checks.filter(c => q === "issues" ? c.status === "fail" || c.status === "warning" :
+    status ? c.status === status : category ? c.group === category :
+    matches(query, c.id, c.title, c.group, HEALTH_LABELS[c.status], c.reason, ...c.evidence));
   const groups = GROUPS.filter(g => shown.some(c => c.group === g));
-  const toggle = (s: HealthStatus) => setFilter({...filter, statuses: filter.statuses.includes(s) ?
-    filter.statuses.filter(x => x !== s) : STATUSES.filter(x => x === s || filter.statuses.includes(x))});
   return <div className="zone-health"><div className="tests-head"><h3>Tests</h3><ScoreBadge score={report.score}/></div>
     <p className={`health-overview health-${report.severity}`}>
       <strong>{report.headline}</strong>
@@ -47,22 +47,11 @@ export function Tests({data, filter, setFilter}: {data: Detail; filter: TestFilt
     <p className="notice">An observed pass covers only the stated evidence, not every nameserver or every part of the linked specification.
       Inconclusive means evidence is missing or incomplete; not tested means the required test was not performed or is not applicable.
       Neither is a failure, and this overview is not an all-clear.</p>
-    <div className="test-filters" role="group" aria-label="Filter tests">
-      <div className="filter-outcomes" role="group" aria-label="Outcome">
-        {STATUSES.map(s => <button key={s} type="button" className={`filter-chip health-${s}`} aria-pressed={filter.statuses.includes(s)}
-          onClick={() => toggle(s)}>{HEALTH_LABELS[s]} <span className="filter-count">{inGroup.filter(c => c.status === s).length}</span></button>)}
-      </div>
-      <label className="filter-group">Category
-        <select value={filter.group ?? ""} onChange={e => setFilter({...filter, group: e.target.value || null})}>
-          <option value="">All categories ({report.checks.length})</option>
-          {report.groups.map(g => <option key={g.group} value={g.group}>
-            {g.group} ({report.checks.filter(c => c.group === g.group).length})</option>)}
-        </select></label>
-      <button type="button" onClick={() => setFilter({statuses: [...STATUSES], group: null})}>Show all</button>
-    </div>
+    <label className="test-search">Search tests<input type="search" value={query} placeholder="Test, category, outcome, finding or Issues"
+      onChange={e => setQuery(e.target.value)}/></label>
     <p className="filter-status" role="status">Showing {shown.length} of {report.checks.length} tests.</p>
     {groups.map(group => <section key={group} aria-label={`${group} health checks`}><h4>{group}</h4>
       <CheckTable checks={shown.filter(c => c.group === group)}/></section>)}
-    {!shown.length && <p className="empty">No tests match the selected filters.</p>}
+    {!shown.length && <p className="empty">No tests match your search.</p>}
   </div>;
 }

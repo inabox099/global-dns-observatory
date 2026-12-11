@@ -234,7 +234,7 @@ function Selection({data, boxes, selected, report, open, select}: {
       {!(current.kind === "nameserver" && sameName(current.name, selected.host)) &&
         <button onClick={() => open({kind: "nameserver", name: selected.host})}>Open nameserver view</button>}</div>
       <Findings items={r.findings}/>
-      <Grid headers={["Address", "Family", "Source", "Outcome", "Response", "RCODE", "Flags", "SOA serial"]}
+      <Grid id="graph-addresses" headers={["Address", "Family", "Source", "Outcome", "Response", "RCODE", "Flags", "SOA serial"]}
         rows={r.addresses.map(a => [a.ip, a.family, a.sources.join(", "), a.final?.outcome ?? "not sampled",
           a.final?.outcome === "response" ? ms(a.final.duration_ms) : null, a.final?.rcode == null ? null : a.final.rcode,
           a.final?.flags == null ? null : `0x${a.final.flags.toString(16).padStart(4, "0")}${a.final.flags & 0x0400 ? " AA" : ""}`, a.serial])}
@@ -252,8 +252,8 @@ function Selection({data, boxes, selected, report, open, select}: {
     {b.kind !== "root" && !(sameName(current.name, b.name) && current.kind === (b.kind === "host" ? "nameserver" : "zone")) &&
       <button onClick={() => open({kind: b.kind === "host" ? "nameserver" : "zone", name: b.name})}>
         {b.kind === "host" ? "Open nameserver view" : "Open zone view"}</button>}</div>
-    {checks.length > 0 && <Grid headers={["Check", "Verdict", "Reason"]} rows={checks.map(c => [c.kind, c.verdict, c.reason])} empty=""/>}
-    {b.kind !== "host" && b.kind !== "name" && <Grid headers={["Nameserver", "Listed by", "Addresses", "Direct check"]}
+    {checks.length > 0 && <Grid id="graph-checks" headers={["Check", "Verdict", "Reason"]} rows={checks.map(c => [c.kind, c.verdict, c.reason])} empty=""/>}
+    {b.kind !== "host" && b.kind !== "name" && <Grid id="graph-nameservers" headers={["Nameserver", "Listed by", "Addresses", "Direct check"]}
       rows={hosts.map(h => {
         const r = report(h, b.name);
         return [<button className="link" onClick={() => select({type: "ns", host: h, zone: b.name})}>{h}</button>,

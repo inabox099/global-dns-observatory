@@ -8,9 +8,9 @@ nameserver addresses answered authoritatively.
 - **Operator stack:** Run a bounded DNS trace or request a sweep across
   IANA's TLD list with RDAP enrichment. Review current inventory and run
   history in Grafana.
-- **Optional explorer:** Search for public zones and nameservers without
+- **Explorer:** Search for public zones and nameservers without
   adding them to the operator inventory.
-- **Optional admin console:** Manage inventory, zone groups, and recurring
+- **Admin console:** Manage inventory, zone groups, and recurring
   probe schedules.
 
 The base stack does not initiate DNS probes on startup or enable recurring
@@ -24,15 +24,23 @@ You need Docker with Compose or Podman with `podman-compose`. Python is already
 included in the application image; you do not need a local Python install to
 run the stack. A live trace requires outbound UDP and TCP port 53.
 
-From the project root:
+From the project root, create the admin console's login password hash (it prompts for
+the password; see [Admin console](docs/admin.md#enable-on-localhost)), then start every service:
 
 ```sh
 test -e .env || cp .env.example .env
+install -d -m 711 local-admin
+(umask 077; .venv/bin/python -m apps.admin_api.password > local-admin/password.hash) &&
+  chmod 0444 local-admin/password.hash
 docker compose -p gdo-mvp up -d --build
 docker compose -p gdo-mvp ps -a
 ```
 
-For Podman, substitute `podman-compose` for `docker compose` throughout.
+For Podman, substitute `podman-compose` for `docker compose` throughout. `podman-compose ps` has no `-a` option and
+already lists stopped containers, so use `podman-compose -p gdo-mvp ps`. This also applies when `docker` is Podman's
+Docker shim, which hands `docker compose` off to `podman-compose`.
+This starts the operator stack, Grafana (port 3000), the admin console
+(http://127.0.0.1:8080) and the explorer (http://127.0.0.1:8081) with its discovery worker.
 Keep the same project name to reuse the same volumes. The one-shot `migrate`
 service should exit with code 0; wait for the other services to become healthy
 before using `--no-deps`. Check `docker compose -p gdo-mvp logs migrate` if

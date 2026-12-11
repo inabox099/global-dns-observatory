@@ -4,7 +4,7 @@ import {api, message, path, sameName, send, useRead, type Detail, type Entity, t
 import {AccountMenu, InviteView, SignIn} from "./Account";
 import {ManagedView} from "./Managed";
 import {GraphTab, Observations, ServerView, Validation, ZoneServers} from "./Evidence";
-import {DEFAULT_FILTER, Tests, type TestFilter} from "./Health";
+import {Tests} from "./Health";
 import {Summary} from "./Summary";
 import {Registration} from "./Registration";
 import {Grid} from "./ui";
@@ -49,7 +49,7 @@ function History({snapshot}: {snapshot: Snapshot}) {
   const next = read?.data?.next_cursor;
   return <><h3>Snapshot history</h3><p>Select a run to inspect its evidence. Dates are as reported by the observatory.</p>
     {read?.error ? <p role="alert">{read.error}</p> : !read?.data ? <p role="status">Loading history…</p> :
-      <Grid headers={["Observed at","Completeness","Reason","Run"]} empty="No snapshots are listed."
+      <Grid id="snapshot-history" headers={["Observed at","Completeness","Reason","Run"]} empty="No snapshots are listed."
         rows={read.data.items.map(s => [s.observed_at,s.completeness,s.reason,
           <button className="link" onClick={() => go({kind,name,run_id:s.run_id})}>{s.run_id}{s.run_id === snapshot.run_id && " · viewing"}</button>])}/>}
     {(pages.length > 1 || next) && <nav className="actions" aria-label="Snapshot pages">
@@ -63,9 +63,9 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
   const tabs = kind === "zone" ? ["Summary","Delegation graph","Tests","Nameservers","DNSSEC","RDAP","Evidence","History"] :
     ["Addresses","Timings","Configuration","Zones","Delegation graph","DNSSEC","Evidence","History"];
   const [tab,setTab] = useState(tabs[0]);
-  const [filter,setFilter] = useState<TestFilter>(DEFAULT_FILTER);
-  function showTests(f: TestFilter) {
-    setFilter(f); setTab("Tests"); document.getElementById(`tab-${tabs.indexOf("Tests")}`)?.scrollIntoView?.({block: "nearest"});
+  const [testQuery,setTestQuery] = useState("");
+  function showTests(query: string) {
+    setTestQuery(query); setTab("Tests"); document.getElementById(`tab-${tabs.indexOf("Tests")}`)?.scrollIntoView?.({block: "nearest"});
   }
   function activate(i: number) {
     setTab(tabs[i]); document.getElementById(`tab-${i}`)?.focus();
@@ -86,7 +86,7 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
       <section id="panel" role="tabpanel" aria-labelledby={`tab-${tabs.indexOf(tab)}`} tabIndex={0}>
         {tab === "Delegation graph" ? <GraphTab data={data} open={e => go({...e,run_id:data.snapshot.run_id})}/> : tab === "DNSSEC" ? <Validation data={data}/> :
           tab === "Summary" ? <Summary data={data} open={e => go({...e,run_id:data.snapshot.run_id})} showTests={showTests}/> :
-          tab === "Tests" ? <Tests data={data} filter={filter} setFilter={setFilter}/> :
+          tab === "Tests" ? <Tests data={data} query={testQuery} setQuery={setTestQuery}/> :
           tab === "RDAP" ? <Registration name={data.snapshot.entity.name} observation={data.rdap}/> :
           tab === "Nameservers" ? <ZoneServers data={data} zone={data.snapshot.entity.name} open={e => go({...e,run_id:data.snapshot.run_id})}/> :
           tab === "Evidence" ? <Observations data={data}/> : tab === "History" ? <History snapshot={data.snapshot}/> : <ServerView tab={tab} data={data} open={e => go({...e,run_id:data.snapshot.run_id})}/>}
@@ -100,37 +100,48 @@ function App() {
   const meRead = useRead<Me>("auth/me",0,meRevision);
   useEffect(() => { if (meRead?.data) setMe(meRead.data); }, [meRead?.data]);
   const refreshMe = () => setMeRevision(r => r + 1);
-  const [kind,setKind] = useState<Kind>(selected?.kind ?? "zone"), [query,setQuery] = useState("");
+  const [query,setQuery] = useState(""), [submitted,setSubmitted] = useState("");
   const [busy,setBusy] = useState(false), [notice,setNotice] = useState(""), [error,setError] = useState("");
   const operation = useRef<AbortController | null>(null);
   useEffect(() => {
     const change = () => {
       operation.current?.abort(); operation.current = null; setBusy(false); setError(""); setNotice("");
-      const current = selection(); setSelected(current); setKind(current?.kind ?? "zone"); setQuery("");
+      const current = selection(); setSelected(current); setQuery(""); setSubmitted("");
       setCurrent(page()); setSigningIn(false);
     };
     window.addEventListener("hashchange",change);
     return () => {window.removeEventListener("hashchange",change); operation.current?.abort();};
   },[]);
-  const name = query.trim(), searchUrl = path("search",{q:name,kind});
+  const name = query.trim(), searchUrl = path("search",{q:name});
   const search = useRead<{items: Entity[]}>(name ? searchUrl : null,220);
   function edit() {
-    operation.current?.abort(); operation.current = null; setBusy(false); setNotice(""); setError("");
+    operation.current?.abort(); operation.current = null; setBusy(false); setNotice(""); setError(""); setSubmitted("");
   }
   function show(e: Selection) {
-    setQuery(""); setNotice(""); setError(""); go(e);
+    setQuery(""); setSubmitted(""); setNotice(""); setError(""); go(e);
   }
-  async function perform(entity: Entity, lookup: boolean) {
+  async function lookup(q: string) {
     if (operation.current) return;
     const controller = new AbortController(), {signal} = controller;
     operation.current = controller; setBusy(true); setError(""); setNotice("");
     try {
-      if (lookup) {
-        const {items} = await api<{items: Entity[]}>(path("search",{q:entity.name,kind:entity.kind}),signal);
-        const exact = items.find(e => e.kind === entity.kind && sameName(e.name,entity.name));
-        if (exact) {show(exact); return;}
-        if (items.length) {setNotice("Choose a stored match, or discover the exact name."); return;}
-      }
+      const {items} = await api<{items: Entity[]}>(path("search",{q}),signal);
+      const exact = items.filter(e => sameName(e.name,q));
+      if (exact.length === 1) {show(exact[0]); return;}
+      setSubmitted(q);
+      setNotice(exact.length ? "This name is stored as both a zone and a nameserver. Choose one." :
+        items.length ? "Choose a stored match, or discover the exact name." : "No stored observation. Choose how to discover it.");
+    } catch (e) {
+      if (!signal.aborted) setError(message(e));
+    } finally {
+      if (operation.current === controller) {operation.current = null; setBusy(false);}
+    }
+  }
+  async function perform(entity: Entity) {
+    if (operation.current) return;
+    const controller = new AbortController(), {signal} = controller;
+    operation.current = controller; setBusy(true); setError(""); setNotice("");
+    try {
       setNotice(`Submitting discovery for ${entity.name}…`);
       let job = await api<Job>("discoveries",signal,entity);
       while (["queued","running"].includes(job.state)) {
@@ -154,22 +165,22 @@ function App() {
     <AccountMenu me={me} managed={current?.view === "managed"} signIn={() => setSigningIn(true)} signedOut={() => {refreshMe(); if (current?.view === "managed") location.hash = "";}}/></div></header>
     <main><div className="eyebrow">Public observations</div><h1>DNS explorer</h1>
       <p className="intro">Follow a delegation, inspect a nameserver, or revisit an earlier observation.</p>
-      <section className="searchbox"><form role="search" onSubmit={e => {e.preventDefault(); if(name) void perform({kind,name},true);}}>
-        <label>Entity<select value={kind} onChange={e => {edit(); setKind(e.target.value as Kind);}}><option value="zone">Zone</option><option value="nameserver">Nameserver</option></select></label>
-        <label className="query">DNS name<input type="search" value={query} required maxLength={255} spellCheck={false} autoComplete="off" placeholder={kind === "zone" ? "example.org." : "ns1.example.org."}
+      <section className="searchbox"><form role="search" onSubmit={e => {e.preventDefault(); if(name) void lookup(name);}}>
+        <label className="query">DNS name<input type="search" value={query} required maxLength={255} spellCheck={false} autoComplete="off" placeholder="example.org. or ns1.example.org."
           onChange={e => {edit(); setQuery(e.target.value);}}/></label><button className="primary" disabled={!name || busy}>Search</button>
-      </form><p className="hint">Typing searches stored observations. Submit an unknown name to start discovery from the root.</p>
+      </form><p className="hint">Typing searches stored zones and nameservers. Submit an unknown name to discover it from the root as a zone or a nameserver.</p>
         {name && <div className="suggestions">{search?.error ? <p role="alert">Search unavailable: {search.error}</p> : !matches ? <p role="status">Searching…</p> : <>
           <small>{matches.length ? "Stored matches" : "No stored matches"}</small>
           {matches.map(e => <button key={`${e.kind}:${e.name}`} onClick={() => {edit(); show(e);}}>{e.name} <small>{e.kind}</small></button>)}
-          {!!matches.length && !matches.some(e => e.kind === kind && sameName(e.name,name)) && <button disabled={busy} onClick={() => void perform({kind,name},false)}>Discover {name}</button>}</>}</div>}
+          {(submitted === name || !!matches.length) && (["zone","nameserver"] as Kind[]).filter(k => !matches.some(e => e.kind === k && sameName(e.name,name))).map(k =>
+            <button key={k} disabled={busy} onClick={() => void perform({kind:k,name})}>Discover {name} as {k}</button>)}</>}</div>}
       </section>
       {notice && <p className="notice" role="status">{notice}</p>}{error && <p className="alert" role="alert">{error}</p>}
       {signingIn && !me?.user ? <section className="snapshot"><SignIn onDone={signedIn}/><button onClick={() => setSigningIn(false)}>Cancel</button></section> :
         current?.view === "invite" ? <InviteView token={current.token} me={me} refresh={refreshMe}/> :
         current?.view === "managed" ? (!me ? <p role="status">Loading account…</p> : me.user ? <ManagedView me={me} orgId={current.org} refreshMe={refreshMe}/> :
           <section className="snapshot"><SignIn onDone={signedIn}/></section>) :
-        selected ? <SnapshotView key={JSON.stringify(selected)} selected={selected} busy={busy} discover={e => void perform(e,false)} me={me}/> :
+        selected ? <SnapshotView key={JSON.stringify(selected)} selected={selected} busy={busy} discover={e => void perform(e)} me={me}/> :
         <section className="welcome"><span className="eyebrow">Observation guide</span><h2>Start with a DNS name</h2>
           <div className="guides"><div><h3>01 / Zones</h3><p>Inspect recorded referrals, parent and child NS listings, glue, and validation checks.</p></div>
           <div><h3>02 / Nameservers</h3><p>Resolve a hostname directly, even when it does not appear in a zone’s NS listings.</p></div>

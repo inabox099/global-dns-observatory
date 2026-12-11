@@ -1,4 +1,4 @@
-# Include with compose.policy.yaml AND compose.admin.yaml for policy-bound record checks.
+# Include with compose.policy.yaml for policy-bound record checks.
 services:
   admin:
     environment:

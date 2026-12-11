@@ -2,7 +2,7 @@ import {useState} from "react";
 import {sameName, type Check, type Detail, type Entity, type Evidence, type Rrsig} from "./api";
 import {canon, flagText, ms, rcodeText, samplesFor, serverReport, stats, zoneReport} from "./analysis";
 import {DelegationGraph} from "./DelegationGraph";
-import {Findings, Grid, Nsid} from "./ui";
+import {Findings, Grid, matches, Nsid} from "./ui";
 
 type Open = (e: Entity) => void;
 function Node({name, kind, open}: {name: string; kind: Entity["kind"] | "address"; open: Open}) {
@@ -14,25 +14,26 @@ function Edge({label}: {label: string}) {
   return <span className="edge">{label}<span aria-hidden="true">⟶</span></span>;
 }
 function RecordTable({records}: {records: Evidence[]}) {
-  return <Grid headers={["Zone", "Supplying parent", "Owner", "Type", "Value", "Role", "TTL (s)", "Endpoint", "Observed at", "Measurement"]}
+  return <Grid id="evidence-records" headers={["Zone", "Supplying parent", "Owner", "Type", "Value", "Role", "TTL (s)", "Endpoint", "Observed at", "Measurement"]}
     rows={records.map(r => [r.zone, r.parent_zone, r.owner, r.rrtype, r.value, r.role, r.ttl, r.endpoint, r.observed_at, r.measurement_id])}
     empty="No records were captured in this run."/>;
 }
 const flagCell = (flags?: number | null) => flags == null ? null : `${flagText(flags)} (0x${flags.toString(16).padStart(4, "0")})`;
 
 function RelationshipList({data, open}: {data: Detail; open: Open}) {
-  const [filter, setFilter] = useState("all");
+  const [filter, setFilter] = useState("");
   const groups = new Map<string, Evidence[]>();
   for (const r of data.result.records) {
     if (!["parent_ns", "child_ns", "glue", "resolved"].includes(r.role)) continue;
-    if (filter !== "all" && r.role !== filter) continue;
+    if (!matches(filter, r.role, r.zone, r.parent_zone, r.owner, r.value)) continue;
     const key = JSON.stringify([r.role, r.zone, r.parent_zone, r.owner, r.value]);
     const group = groups.get(key);
     if (group) group.push(r); else groups.set(key, [r]);
   }
   return <><div className="panel-title"><p>Each path comes from a recorded relationship. Missing hops are not filled in.</p>
-    <label>Relationship<select value={filter} onChange={e => setFilter(e.target.value)}>
-      {["all", "parent_ns", "child_ns", "glue", "resolved"].map(k => <option key={k} value={k}>{k === "all" ? "All relationships" : k}</option>)}</select></label></div>
+    <label>Search relationships<input type="search" value={filter} placeholder="Relationship, name or address"
+      onChange={e => setFilter(e.target.value)}/></label></div>
+    <p className="filter-status" role="status">Showing {groups.size} relationships.</p>
     <div className="graph">{[...groups].map(([key, records]) => {
       const r = records[0], ns = r.role === "parent_ns" || r.role === "child_ns";
       return <article className="path" key={key}><div className="nodes">
@@ -137,7 +138,7 @@ export function Validation({data}: {data: Detail}) {
 
 export function Observations({data}: {data: Detail}) {
   return <><h3>Trace records</h3><RecordTable records={data.result.records}/>
-    <h3>Trace attempts</h3><Grid headers={["Branch", "Question", "Type", "Endpoint", "Transport", "Outcome", "Duration (ms)", "RCODE", "Error", "Measurement"]}
+    <h3>Trace attempts</h3><Grid id="trace-attempts" headers={["Branch", "Question", "Type", "Endpoint", "Transport", "Outcome", "Duration (ms)", "RCODE", "Error", "Measurement"]}
       rows={data.attempts.map(a => [a.branch, a.qname, a.qtype, a.endpoint, a.transport, a.outcome, a.duration_ms, rcodeText(a.rcode), a.error, a.measurement_id])}
       empty="No attempts were reported."/></>;
 }
@@ -166,7 +167,7 @@ export function ZoneServers({data, zone, open}: {data: Detail; zone: string; ope
           <span className={`chip health h-${s.health}`}>{{ok: "healthy", info: "info", warn: "warning", error: "failed", none: "not checked"}[s.health]}</span>
           {s.timing && <span className="chip">median {ms(s.timing.median)}</span>}</span></header>
       <Findings items={s.findings.filter(f => f.level !== "ok")}/>
-      <Grid headers={["Address", "Family", "Source", "Outcome", "Response", "RCODE", "Flags", "EDNS", "NSID", "SOA serial"]}
+      <Grid id="zone-server-addresses" headers={["Address", "Family", "Source", "Outcome", "Response", "RCODE", "Flags", "EDNS", "NSID", "SOA serial"]}
         rows={s.addresses.map(a => [a.ip, a.family, a.sources.join(", "), a.final?.outcome ?? probeOutcome(a.ip),
           a.final?.outcome === "response" ? ms(a.final.duration_ms) : probe(a.ip)?.outcome === "response" ? ms(probe(a.ip)!.duration_ms) : null,
           rcodeText(a.final?.rcode ?? probe(a.ip)?.rcode), flagCell(a.final?.flags),
@@ -182,19 +183,19 @@ export function ServerView({tab, data, open}: {tab: string; data: Detail; open: 
   const report = serverReport(data, host, zone);
   const direct = samplesFor(data, host);
   if (tab === "Zones") return <><h3>Observed zone listings</h3><p>These observations are not an inventory of every zone this server serves.</p>
-    <Grid headers={["Zone", "Nameserver", "Source"]} rows={data.zones.filter(z => sameName(z.nameserver, host)).map(z => [
+    <Grid id="server-zones" headers={["Zone", "Nameserver", "Source"]} rows={data.zones.filter(z => sameName(z.nameserver, host)).map(z => [
       <button className="link" onClick={() => open({kind: "zone", name: z.zone})}>{z.zone}</button>, z.nameserver, z.source])}
       empty="No zone listings were reported for this host."/></>;
   if (tab === "Addresses") {
     const records = data.result.records.filter(r => sameName(host, r.owner) && ["A", "AAAA"].includes(r.rrtype));
     return <><h3>Address observations</h3><p>Addresses recorded for this hostname, whether or not a zone lists it.</p>
       {report.outcome && <p>Resolution outcome: <strong>{report.outcome}</strong></p>}
-      <Grid headers={["Address", "Family", "Source", "Direct check", "Response"]}
+      <Grid id="server-addresses" headers={["Address", "Family", "Source", "Direct check", "Response"]}
         rows={report.addresses.map(a => [a.ip, a.family, a.sources.join(", "), a.final?.outcome ?? "not sampled",
           a.final?.outcome === "response" ? ms(a.final.duration_ms) : null])}
         empty="No address records were observed for this hostname."/>
       {records.length > 0 && <details><summary>{records.length} supporting address {records.length === 1 ? "record" : "records"}</summary>
-        <Grid headers={["Address", "Type", "Role", "Zone", "Supplying parent", "TTL (s)", "Endpoint", "Measurement"]}
+        <Grid id="server-address-records" headers={["Address", "Type", "Role", "Zone", "Supplying parent", "TTL (s)", "Endpoint", "Measurement"]}
           rows={records.map(r => [r.value, r.rrtype, r.role, r.zone, r.parent_zone, r.ttl, r.endpoint, r.measurement_id])} empty=""/></details>}</>;
   }
   const context = ["Endpoint", "Question", "Type", "Transport", "Outcome"];
@@ -204,14 +205,14 @@ export function ServerView({tab, data, open}: {tab: string; data: Detail; open: 
       <p>Only checks addressed to this hostname are shown. Resolution time and other hosts sharing an address are excluded.</p>
       {t && <dl className="meta"><div><dt>Responses</dt><dd>{t.count} of {direct.length}</dd></div><div><dt>Fastest</dt><dd>{ms(t.min)}</dd></div>
         <div><dt>Median</dt><dd>{ms(t.median)}</dd></div><div><dt>Slowest</dt><dd>{ms(t.max)}</dd></div></dl>}
-      <Grid headers={[...context, "Response", "Error", "Measurement"]}
+      <Grid id="server-timings" headers={[...context, "Response", "Error", "Measurement"]}
         rows={direct.map(a => [a.endpoint, a.qname, a.qtype, a.transport, a.outcome, a.outcome === "response" ? ms(a.duration_ms) : null, a.error, a.measurement_id])}
         empty="No direct timing measurements were reported."/></>;
   }
   return <><h3>Observed configuration</h3>
     <p>Derived from direct queries to this hostname{zone ? ` and its listing for ${zone}` : ""}. Only checks addressed to this hostname are shown.</p>
     <Findings items={report.findings}/>
-    <Grid headers={[...context, "RCODE", "Response flags", "EDNS", "NSID", "Measurement"]}
+    <Grid id="server-configuration" headers={[...context, "RCODE", "Response flags", "EDNS", "NSID", "Measurement"]}
       rows={direct.filter(a => a.outcome === "response").map(a => [a.endpoint, a.qname, a.qtype, a.transport, a.outcome, rcodeText(a.rcode),
         flagCell(a.flags), a.edns_version ?? null, <Nsid hex={a.nsid}/>, a.measurement_id])}
       empty="No direct configuration measurements were reported."/></>;

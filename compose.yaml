@@ -16,6 +16,24 @@ x-app: &app
     GRAFANA_URL: http://localhost:3000
     ROOT_HINTS: /app/config/root-hints.txt
 
+x-web: &web
+  init: true
+  read_only: true
+  restart: on-failure:5
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+x-explorer: &explorer
+  <<: *web
+  image: localhost/gdo-explorer:local
+  build:
+    context: .
+    dockerfile: Dockerfile.explorer
+
 services:
   postgres:
     image: postgres:19-alpine
@@ -113,6 +131,9 @@ services:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-observatory_dev}
       CLICKHOUSE_EXPORT_PASSWORD: ${CLICKHOUSE_EXPORT_PASSWORD:-export_dev}
       GRAFANA_CH_PASSWORD: ${GRAFANA_CH_PASSWORD:-grafana_ch_dev}
+      GDO_ADMIN_DB_PASSWORD: ${GDO_ADMIN_DB_PASSWORD:-admin_dev}
+      GDO_EXPLORER_DB_PASSWORD: ${GDO_EXPLORER_DB_PASSWORD:-explorer_dev}
+      GDO_EXPLORER_WORKER_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:-explorer_worker_dev}
     depends_on:
       postgres:
         condition: service_healthy
@@ -167,6 +188,40 @@ services:
         condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
+
+  admin:
+    build:
+      context: .
+      dockerfile: Dockerfile.admin
+    image: localhost/gdo-admin:local
+    <<: *web
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: observatory_admin
+      POSTGRES_PASSWORD: ${GDO_ADMIN_DB_PASSWORD:-admin_dev}
+      GDO_ADMIN_PASSWORD_HASH_FILE: /run/admin/password.hash
+    volumes:
+      - ${GDO_ADMIN_HASH_PATH:-./local-admin/password.hash}:/run/admin/password.hash:ro,Z
+
+  explorer:
+    <<: *explorer
+    ports:
+      - "127.0.0.1:8081:8081"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: gdo_explorer_api
+      POSTGRES_PASSWORD: ${GDO_EXPLORER_DB_PASSWORD:-explorer_dev}
+
+  explorer-worker:
+    <<: *explorer
+    command: ["python", "-m", "apps.explorer_api.worker"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: gdo_explorer_worker
+      POSTGRES_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:-explorer_worker_dev}
+      ROOT_HINTS: /app/config/root-hints.txt
 
 volumes:
   postgres_cluster:

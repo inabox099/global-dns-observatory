@@ -382,10 +382,20 @@ def classify(rows: list[dict], existing: dict[str, dict], groups: dict[str, dict
     return rows
 
 
-def import_view(row: dict, offset: int = 0, action: str | None = None) -> dict:
+def import_view(row: dict, offset: int = 0, action: str | None = None, q: str = "") -> dict:
     rows = row["rows"]
     summary = {a: sum(r["action"] == a for r in rows) for a in ("create", "update", "unchanged", "error")}
-    selected = [r for r in rows if action is None or r["action"] == action]
+    query = q.strip().casefold()
+    labels = {"create": "new", "update": "update", "unchanged": "unchanged", "error": "error"}
+
+    def matches(r: dict) -> bool:
+        values = [str(r["line"]), r["zone"], r["action"], labels[r["action"]], r["notes"],
+                  r["nameserver_group"], r["error"], *(r["tags"] or []), *r["changes"]]
+        if any(r[k] is None for k in ("tags", "notes", "nameserver_group")):
+            values.append("keep")
+        return not query or any(query in str(v).casefold() for v in values if v is not None)
+
+    selected = [r for r in rows if (action is None or r["action"] == action) and matches(r)]
     page = [{k: r[k] for k in ("line", "zone", "action", "changes", "tags", "notes", "nameserver_group", "error")}
             for r in selected[offset:offset + PAGE]]
     return {"id": row["id"], "created_at": row["created_at"], "expires_at": row["expires_at"],
@@ -429,10 +439,11 @@ async def preview_import(org_id: UUID, user: User, request: Request):
 
 @router.get("/imports/{import_id}")
 def read_import(org_id: UUID, import_id: UUID, user: User, offset: int = Query(0, ge=0),
-                action: str | None = Query(None, pattern="^(create|update|unchanged|error)$")):
+                action: str | None = Query(None, pattern="^(create|update|unchanged|error)$"),
+                q: str = Query("", max_length=200)):
     with store.connection() as conn:
         membership(conn, org_id, user)
-        return import_view(load_import(conn, org_id, import_id), offset, action)
+        return import_view(load_import(conn, org_id, import_id), offset, action, q)
 
 
 @router.post("/imports/{import_id}/apply")

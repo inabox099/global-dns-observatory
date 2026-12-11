@@ -1,5 +1,7 @@
 import unittest
+from unittest.mock import patch
 
+from apps.explorer_api.managed import import_view
 from apps.explorer_api.nsgroup import conformance
 from apps.explorer_api.zone_csv import parse_import, safe_cell, write_csv
 
@@ -70,6 +72,55 @@ class ExportCsvTests(unittest.TestCase):
         self.assertEqual([safe_cell(v) for v in ("=1+1", "+1", "-x", "@a", "\tx", "ok", 5, None)],
                          ["'=1+1", "'+1", "'-x", "'@a", "'\tx", "ok", 5, ""])
         self.assertEqual(write_csv(["a", "b"], [["=x", 1]]), "a,b\r\n'=x,1\r\n")
+
+
+class ImportPreviewSearchTests(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(line=i + 2, zone=f"zone-{i}.example.", action="create", changes=[],
+                          tags=["prod"], notes=None, nameserver_group=None, error=None) for i in range(405)]
+        self.rows[-1].update(action="error", zone="LAST.example.", tags=["RareTag"], notes="Special note",
+                             nameserver_group="Primary", changes=["notes"], error="Invalid public name")
+        self.preview = dict(id="preview", rows=self.rows, created_at=None, expires_at=None,
+                            applied_at=None, outcome=None, ignored=[])
+
+    def test_searches_all_rows_before_pagination(self):
+        found = import_view(self.preview, q="  LAST.EXAMPLE  ")
+        self.assertEqual((found["matching"], found["rows"][0]["line"], found["next_offset"]), (1, 406, None))
+        page = import_view(self.preview, offset=200, q="prod")
+        self.assertEqual((page["matching"], len(page["rows"]), page["next_offset"]), (404, 200, 400))
+        self.assertEqual(import_view(self.preview, offset=400, q="prod")["rows"][-1]["line"], 405)
+        self.assertEqual(found["summary"], dict(create=404, update=0, unchanged=0, error=1, total=405))
+        self.assertEqual(len(self.rows), 405)
+
+    def test_visible_fields_labels_empty_queries_and_action_compatibility(self):
+        for query in ("raretag", "special NOTE", "Primary", "Invalid public", "406"):
+            with self.subTest(query=query):
+                self.assertEqual(import_view(self.preview, q=query)["matching"], 1)
+        self.assertEqual(import_view(self.preview, q="new")["matching"], 404)
+        self.assertEqual(import_view(self.preview, q="keep")["matching"], 404)
+        self.assertEqual(import_view(self.preview, q="  ")["matching"], 405)
+        self.assertEqual(import_view(self.preview, action="error", q="last")["matching"], 1)
+        self.assertEqual(import_view(self.preview, action="create", q="last")["matching"], 0)
+        self.assertEqual(import_view(self.preview, q="missing")["rows"], [])
+
+    def test_api_query_is_bounded_and_authorized(self):
+        from fastapi.testclient import TestClient
+        from apps.explorer_api.main import app
+        from apps.explorer_api.accounts import require_user
+
+        with patch("apps.explorer_api.managed.store.connection") as connection, \
+                patch("apps.explorer_api.managed.membership") as membership, \
+                patch("apps.explorer_api.managed.load_import", return_value=self.preview):
+            app.dependency_overrides[require_user] = lambda: {"id": "test"}
+            self.addCleanup(app.dependency_overrides.pop, require_user, None)
+            client = TestClient(app)
+            url = "/api/v1/orgs/00000000-0000-4000-8000-000000000001/imports/00000000-0000-4000-8000-000000000002"
+            self.assertEqual(client.get(url, params={"q": "x" * 201}).status_code, 422)
+            result = client.get(url, params={"q": "last"})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()["matching"], 1)
+            membership.assert_called_once()
+            connection.assert_called_once()
 
 
 if __name__ == "__main__":

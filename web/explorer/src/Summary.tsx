@@ -3,12 +3,12 @@ import {sameName, type Detail, type Entity} from "./api";
 import {ancestors, canon, ms, zoneReport} from "./analysis";
 import {HEALTH_LABELS, SCORE_FORMULA, specification, type HealthStatus} from "./health";
 import {alg} from "./healthProbes";
-import {DEFAULT_FILTER, ScoreBadge, STATUSES, type TestFilter} from "./Health";
+import {ScoreBadge, STATUSES} from "./Health";
 import {Grid, Nsid} from "./ui";
 
 const fact = (label: string, value: ReactNode) => <div key={label}><dt>{label}</dt><dd>{value ?? "—"}</dd></div>;
 
-export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity) => void; showTests: (f: TestFilter) => void}) {
+export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity) => void; showTests: (query: string) => void}) {
   const zone = canon(data.snapshot.entity.name);
   const health = data.health;
   if (!health) return <p role="status">A health summary is not available for this snapshot.</p>;
@@ -38,7 +38,7 @@ export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity
         <p className="score-formula">Score = {SCORE_FORMULA}. Inconclusive and not-tested cases are excluded.</p>
         <div className="score-counts" role="group" aria-label="Test outcomes">
           {STATUSES.map(s => <button key={s} type="button" className={`filter-chip health-${s}`}
-            onClick={() => showTests({statuses: [s], group: null})}>{HEALTH_LABELS[s]} <span className="filter-count">{count(s)}</span></button>)}
+            onClick={() => showTests(HEALTH_LABELS[s])}>{HEALTH_LABELS[s]} <span className="filter-count">{count(s)}</span></button>)}
         </div>
       </div>
     </section>
@@ -50,14 +50,14 @@ export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity
           <span className={`badge health-${c.status}`}>{HEALTH_LABELS[c.status]}</span>
           <div><a href={specification(c.id)} target="_blank" rel="noreferrer">{c.id}</a> {c.title}<p>{c.reason}</p></div>
         </li>)}</ul> : <p className="empty">No failed or warning tests in this snapshot.</p>}
-        {issues.length > 0 && <button type="button" onClick={() => showTests({statuses: ["fail", "warning"], group: null})}>
+        {issues.length > 0 && <button type="button" onClick={() => showTests("Issues")}>
           Show all {issues.length} issue{issues.length === 1 ? "" : "s"} in Tests</button>}
       </section>
       <section aria-label="Test categories">
         <h3>Categories</h3>
-        <Grid headers={["Category", "Score", "Passed", "Warnings", "Failed", "Inconclusive"]} empty="No tests were evaluated."
+        <Grid id="health-categories" headers={["Category", "Score", "Passed", "Warnings", "Failed", "Inconclusive"]} empty="No tests were evaluated."
           rows={health.groups.map(g => [
-            <button type="button" className="link" onClick={() => showTests({...DEFAULT_FILTER, group: g.group})}>{g.group}</button>,
+            <button type="button" className="link" onClick={() => showTests(g.group)}>{g.group}</button>,
             <span className={`score-pill score-${g.level}`} title={g.grade}>{g.score ?? "—"}</span>,
             g.pass, g.warning, g.fail, g.inconclusive])}/>
       </section>
@@ -84,7 +84,7 @@ export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity
     </dl>
 
     <h3>Nameservers</h3>
-    <Grid headers={["Nameserver", "Listed by", "IPv4", "IPv6", "Median response", "NSID", "Status"]} empty="No NS listings were observed for this zone."
+    <Grid id="summary-nameservers" headers={["Nameserver", "Listed by", "IPv4", "IPv6", "Median response", "NSID", "Status"]} empty="No NS listings were observed for this zone."
       rows={report.servers.map(s => [
         <button type="button" className="link" onClick={() => open({kind: "nameserver", name: s.host})}>{s.host}</button>,
         [s.parent && "parent", s.child && "child"].filter(Boolean).join(", ") || null,

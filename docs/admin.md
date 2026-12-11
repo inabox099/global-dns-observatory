@@ -1,18 +1,19 @@
 # Admin console
 
-The optional React console and FastAPI service manage **configuration**, not probe
+The React console and FastAPI service manage **configuration**, not probe
 results. The scheduler reads PostgreSQL independently of the web service. Saving an
 inventory entry or interval does not run a probe. Use Grafana for results and the
 existing CLI for the whole-IANA sweep.
 
 ## Enable on localhost
 
-Keep the same Compose project name as the existing deployment. If upgrading an
+The default Compose stack starts the console on port 8080. Keep the same Compose
+project name as the existing deployment. If upgrading an
 older service stack, [migrate its data first](operations.md#upgrading-the-service-stack).
 From the repository root:
 
-1. Add `GDO_ADMIN_DB_PASSWORD` to your private `.env` or exported environment.
-   Generate an independent random value, for example with `openssl rand -hex 32`.
+1. Set `GDO_ADMIN_DB_PASSWORD` in your private `.env` or exported environment
+   (local development falls back to `admin_dev`). Generate an independent random value, for example with `openssl rand -hex 32`.
    This is a PostgreSQL service credential, **not** the browser password. Do not
    reuse the database owner, worker or Grafana password.
 2. Create the interactive login password hash. Use the project's Python environment
@@ -27,17 +28,16 @@ From the repository root:
    Directory execute-only permissions allow the non-root container UID to read
    the mode-0444 hash without allowing it to list the directory. Never put this file,
    your `.env`, or your login password in source control.
-3. Build and start the updated services using the admin override:
+3. Build and start the services:
 
    ```sh
    P=gdo-mvp
-   podman-compose -p "$P" -f compose.yaml -f compose.admin.yaml up -d --build
-   podman-compose -p "$P" -f compose.yaml -f compose.admin.yaml ps
+   podman-compose -p "$P" up -d --build
+   podman-compose -p "$P" ps
    ```
 
    For Docker use `docker compose` instead. The migration service must exit
-   successfully. It provisions the dedicated admin DB role when the credential
-   is supplied. Open **<http://127.0.0.1:8080>** and enter the browser password.
+   successfully. It provisions the dedicated admin DB role. Open **<http://127.0.0.1:8080>** and enter the browser password.
    Use one hostname consistently: sessions are same-origin. Do not publish the
    port externally or expose the service through a reverse proxy.
 
@@ -46,7 +46,7 @@ operator policy using all four files, in this order:
 
 ```sh
 podman-compose -p "$P" -f compose.yaml -f compose.policy.yaml \
-  -f compose.admin.yaml -f compose.admin-policy.yaml up -d --build
+  -f compose.admin-policy.yaml up -d --build
 ```
 
 The scheduler, worker and API need the same policy directory for these checks.
@@ -88,7 +88,7 @@ By default the console shows the policy **read-only**. To edit it in the browser
 
    ```sh
    podman-compose -p "$P" -f compose.yaml -f compose.policy.yaml \
-     -f compose.admin.yaml -f compose.admin-policy-edit.yaml up -d --build
+     -f compose.admin-policy-edit.yaml up -d --build
    ```
 
 To change the policy, open **Manage authorizations**. Add or remove entries, or

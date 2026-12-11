@@ -200,7 +200,8 @@ class Explorer(unittest.TestCase):
                 self.rdap_reads.append(url.path)
             return route.fulfill(status=500, json=dict(detail="Registration tab must not send RDAP requests"))
         if resource == "search":
-            items = [dict(kind="zone", name=ZONE)] if params["kind"] == "zone" and params["q"] in ZONE else []
+            self.assertNotIn("kind", params)
+            items = [dict(kind="zone", name=ZONE)] if params["q"] in ZONE else []
             return route.fulfill(json=dict(items=items))
         if resource in ("zones", "nameservers"):
             kind = "zone" if resource == "zones" else "nameserver"
@@ -263,11 +264,13 @@ class Explorer(unittest.TestCase):
         self.assertFalse(self.posts)
 
     def test_discover_unlisted_nameserver_and_isolate_samples(self):
-        self.page.get_by_label("Entity").select_option("nameserver")
+        expect(self.page.get_by_role("combobox")).to_have_count(0)
         self.page.get_by_label("DNS name").fill(HOST)
         expect(self.page.get_by_text("No stored matches")).to_be_visible()
-        self.assertFalse(self.posts)
         self.page.get_by_role("button", name="Search", exact=True).click()
+        expect(self.page.get_by_role("status")).to_contain_text("Choose how to discover it")
+        self.assertFalse(self.posts)
+        self.page.get_by_role("button", name=f"Discover {HOST} as nameserver").click()
         expect(self.page.get_by_role("status")).to_contain_text("queued")
         expect(self.page.get_by_role("status")).to_contain_text("running")
         expect(self.page.get_by_role("tabpanel")).to_contain_text("2001:db8::1")
@@ -306,9 +309,7 @@ class Explorer(unittest.TestCase):
         expect(summary.get_by_role("table").last.locator("code.nsid").first).to_have_text("ns1")
 
     def health_status(self, panel, case, status):
-        toggle = panel.get_by_role("group", name="Outcome").get_by_role("button", name=re.compile(f"^{status} "))
-        if toggle.get_attribute("aria-pressed") == "false":
-            toggle.click()
+        panel.get_by_label("Search tests").fill("")
         row = panel.get_by_role("row").filter(has=self.page.get_by_role("link", name=case, exact=True))
         expect(row.locator(".badge"), case).to_have_text(status)
         return row
@@ -343,9 +344,9 @@ class Explorer(unittest.TestCase):
         expect(panel).to_contain_text("Insufficient evidence")
         for case in ("BASIC01", "BASIC02", "DELEGATION01", "DELEGATION04", "CONSISTENCY01"):
             self.health_status(panel, case, "Inconclusive")
-        outcomes = panel.get_by_role("group", name="Outcome")
-        expect(outcomes.get_by_role("button", name=re.compile("^Failed "))).to_have_text("Failed 0")
-        expect(outcomes.get_by_role("button", name=re.compile("^Observed pass "))).to_have_text("Observed pass 0")
+        for outcome in ("Failed", "Observed pass"):
+            panel.get_by_label("Search tests").fill(outcome)
+            expect(panel.get_by_role("status")).to_contain_text("Showing 0 of")
         self.assertFalse(self.posts)
 
     def test_health_partial_samples_and_missing_soa_remain_inconclusive(self):
@@ -392,6 +393,45 @@ class Explorer(unittest.TestCase):
         health_tab.press("ArrowRight")
         expect(self.page.get_by_role("tab", name="Nameservers", exact=True)).to_be_focused()
         self.assertFalse(self.posts)
+
+    def test_test_search_and_shared_column_preferences(self):
+        self.observation = health_detail()
+        self.open_zone()
+        panel = self.tab("Tests")
+        frames = panel.get_by_role("region", name="health-tests table", exact=True)
+        first = frames.first
+        first.get_by_text("Columns", exact=True).click()
+        first.get_by_label("Observation", exact=True).uncheck()
+        expect(panel.get_by_role("columnheader", name="Observation", exact=True)).to_have_count(0)
+        panel.get_by_label("Search tests").fill("  DNSSEC02 ")
+        expect(panel.get_by_role("row").filter(has=self.page.get_by_role("link", name="DNSSEC02", exact=True))).to_have_count(1)
+        expect(panel.get_by_role("status")).to_contain_text("Showing 1 of")
+        panel.get_by_label("Search tests").fill("does-not-exist")
+        expect(panel).to_contain_text("No tests match your search")
+        panel.get_by_label("Search tests").fill("")
+        expect(panel.get_by_role("columnheader", name="Observation", exact=True)).to_have_count(0)
+        self.page.reload()
+        panel = self.tab("Tests")
+        expect(panel.get_by_role("columnheader", name="Observation", exact=True)).to_have_count(0)
+        panel.get_by_text("Columns", exact=True).first.click()
+        panel.get_by_role("button", name="Reset columns").first.click()
+        self.assertGreater(panel.get_by_role("columnheader", name="Observation", exact=True).count(), 1)
+
+    def test_relationship_text_search(self):
+        self.open_zone()
+        panel = self.tab("Delegation graph")
+        panel.get_by_text("Relationship list").click()
+        relationships = panel.locator(".relationships")
+        search = relationships.get_by_label("Search relationships")
+        search.fill("glue")
+        expect(relationships.locator("article.path")).to_have_count(1)
+        search.fill("192.0.2.53")
+        expect(relationships.locator("article.path")).to_have_count(1)
+        search.fill("nothing-matches")
+        expect(relationships).to_contain_text("No matching relationships")
+        search.fill("")
+        expect(relationships.locator("article.path")).to_have_count(4)
+        expect(relationships.get_by_role("combobox")).to_have_count(0)
 
     def test_health_failures_and_soa_disagreement(self):
         self.observation = health_detail()
@@ -568,21 +608,23 @@ class Explorer(unittest.TestCase):
         summary.get_by_role("region", name="Test categories").get_by_role("button", name="Nameserver", exact=True).click()
         tests = self.page.get_by_role("tabpanel")
         expect(self.page.get_by_role("tab", name="Tests", exact=True)).to_have_attribute("aria-selected", "true")
-        expect(tests.get_by_label("Category")).to_have_value("Nameserver")
+        expect(tests.get_by_label("Search tests")).to_have_value("Nameserver")
         expect(tests.locator("section h4")).to_have_text(["Nameserver"])
-        outcomes = tests.get_by_role("group", name="Outcome")
-        outcomes.get_by_role("button", name=re.compile("^Observed pass ")).click()
-        outcomes.get_by_role("button", name=re.compile("^Inconclusive ")).click()
-        outcomes.get_by_role("button", name=re.compile("^Warning ")).click()
+        tests.get_by_label("Search tests").fill("NAMESERVER01")
         expect(tests.get_by_role("row").filter(has=self.page.get_by_role("link"))).to_have_count(1)
         expect(tests.get_by_role("status")).to_contain_text("Showing 1 of")
-        tests.get_by_role("button", name="Show all").click()
-        expect(tests.get_by_label("Category")).to_have_value("")
+        tests.get_by_label("Search tests").fill("")
         expect(tests.locator("section h4").filter(has_text="DNSSEC")).to_have_count(1)
-        self.tab("Summary").get_by_role("group", name="Test outcomes").get_by_role("button", name=re.compile("^Failed ")).click()
+        outcomes = self.tab("Summary").get_by_role("group", name="Test outcomes")
+        failed = outcomes.get_by_role("button", name=re.compile("^Failed "))
+        count = int(failed.locator(".filter-count").inner_text())
+        failed.click()
         tests = self.page.get_by_role("tabpanel")
-        expect(tests.get_by_role("row").filter(has=self.page.get_by_role("link"))).to_have_count(
-            int(outcomes.get_by_role("button", name=re.compile("^Failed ")).locator(".filter-count").inner_text()))
+        expect(tests.get_by_label("Search tests")).to_have_value("Failed")
+        expect(tests.get_by_role("row").filter(has=self.page.get_by_role("link"))).to_have_count(count)
+        self.tab("Summary").get_by_role("button", name=re.compile("^Show all .* in Tests$")).click()
+        expect(tests.get_by_label("Search tests")).to_have_value("Issues")
+        self.assertTrue(all(s in ("Failed", "Warning") for s in tests.locator("td .badge").all_text_contents()))
 
     def test_summary_bogus_dnssec_caps_score(self):
         data = probe_detail()
@@ -721,7 +763,7 @@ class Explorer(unittest.TestCase):
         self.open_zone()
         expect(self.tab("DNSSEC").get_by_role("region", name="RRSIG summary")).to_contain_text("not recorded for this snapshot")
 
-    def test_registration_dnssec_metadata_is_not_live_validation_and_wraps_on_mobile(self):
+    def test_registration_dnssec_metadata_is_not_live_validation_and_scrolls_on_mobile(self):
         self.rdap_results["latest"] = registration(ZONE)
         self.rdap_results["latest"]["result"]["secure_dns"] = dict(
             zone_signed=None, delegation_signed=False, max_sig_life=0,
@@ -736,6 +778,9 @@ class Explorer(unittest.TestCase):
         expect(panel.locator(".meta div").filter(has_text="Maximum signature lifetime")).to_contain_text("0")
         expect(panel.get_by_role("row").filter(has_text="12345")).to_contain_text("ABCD" * 16)
         expect(panel.get_by_role("row").filter(has_text="257")).to_contain_text("AQID" * 128)
+        scroller = panel.get_by_role("region", name="registration-dnskey table", exact=True).locator(".scroll")
+        self.assertTrue(scroller.evaluate("el => el.scrollWidth > el.clientWidth"))
+        self.assertEqual(panel.locator("td .wrap").last.evaluate("el => getComputedStyle(el).whiteSpace"), "nowrap")
         self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= window.innerWidth"))
 
     def test_registration_root_and_nameserver_scope_keyboard_and_mobile(self):

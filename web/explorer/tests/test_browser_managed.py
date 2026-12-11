@@ -39,6 +39,10 @@ class ManagedZones(unittest.TestCase):
         self.addCleanup(self.page.close)
         self.errors, self.calls = [], []
         self.user = None
+        self.has_org, self.org_name, self.role = True, "Ops", "owner"
+        self.invitations, self.import_rows = [], None
+        self.fail_add, self.fail_preview, self.applied = False, False, False
+        self.held_preview = None
         self.lookups = 0
         self.zones = [
             zone("alpha.example.", tags=["prod"], notes="Main site", run_id="r1", observed_at=STAMP, state="complete",
@@ -65,7 +69,7 @@ class ManagedZones(unittest.TestCase):
         if not self.user:
             return dict(user=None, organizations=[])
         return dict(user=dict(id="u1", email=self.user),
-                    organizations=[dict(id=ORG, name="Ops", role="owner", zone_count=len(self.zones))])
+                    organizations=[dict(id=ORG, name=self.org_name, role=self.role, zone_count=len(self.zones))] if self.has_org else [])
 
     def route(self, route):
         req = route.request
@@ -79,9 +83,22 @@ class ManagedZones(unittest.TestCase):
         if rest == "auth/login":
             self.user = json.loads(body)["email"]
             return route.fulfill(json=self.me())
+        if rest == "orgs" and req.method == "POST":
+            self.org_name, self.has_org = json.loads(body)["name"], True
+            return route.fulfill(status=201, json=dict(id=ORG, name=self.org_name, role="owner", zone_count=0))
+        if rest == f"orgs/{ORG}" and req.method == "GET":
+            return route.fulfill(json=dict(id=ORG, name=self.org_name, role=self.role, created_at=STAMP,
+                members=[dict(user_id="u1", email=self.user, role=self.role, joined_at=STAMP)], invitations=self.invitations))
+        if rest == f"{org}invitations" and req.method == "POST":
+            invitation = dict(id="inv1", role=json.loads(body)["role"], created_at=STAMP,
+                              expires_at=STAMP, used_at=None, used_by=None)
+            self.invitations.append(invitation)
+            return route.fulfill(status=201, json=dict(invitation, token="one-use-token"))
         if rest == f"{org}zones" and req.method == "GET":
             return route.fulfill(json=dict(items=self.zones, managed_interval_hours=24))
         if rest == f"{org}zones" and req.method == "POST":
+            if self.fail_add:
+                return route.fulfill(status=422, json=dict(detail="Zone could not be added"))
             name = json.loads(body)["zone"].rstrip(".") + "."
             added = zone(name, pending=True)
             self.zones.append(added)
@@ -113,10 +130,18 @@ class ManagedZones(unittest.TestCase):
         if rest == f"{org}imports" and req.method == "POST":
             return route.fulfill(json=self.preview(applied=False))
         if rest.startswith(f"{org}imports/") and rest.endswith("/apply"):
+            self.applied = True
             return route.fulfill(json=self.preview(applied=True))
         if rest.startswith(f"{org}imports/"):
-            action = parse_qs(url.query).get("action", [None])[0]
-            return route.fulfill(json=self.preview(applied=False, action=action))
+            params = parse_qs(url.query)
+            query = params.get("q", [""])[0]
+            if query == "slow":
+                self.held_preview = route
+                return
+            if self.fail_preview:
+                return route.fulfill(status=503, json=dict(detail="Preview search unavailable"))
+            return route.fulfill(json=self.preview(applied=self.applied, query=query,
+                                                   offset=int(params.get("offset", ["0"])[0])))
         if rest == "search":
             return route.fulfill(json=dict(items=[dict(kind="zone", name=ZONE)]))
         if rest == "zones":
@@ -124,19 +149,24 @@ class ManagedZones(unittest.TestCase):
             return route.fulfill(json=dict(data, health=None))
         return route.fulfill(status=404, json=dict(detail="not mocked"))
 
-    def preview(self, applied, action=None):
-        rows = [dict(line=2, zone="delta.example.", action="create", changes=[], tags=["new"], notes=None,
+    def preview(self, applied, query="", offset=0):
+        rows = self.import_rows or [dict(line=2, zone="delta.example.", action="create", changes=[], tags=["new"], notes=None,
                      nameserver_group="Primary", error=None),
                 dict(line=3, zone="alpha.example.", action="update", changes=["notes"], tags=None, notes="Changed",
                      nameserver_group=None, error=None),
                 dict(line=4, zone="localhost", action="error", changes=[], tags=None, notes=None,
                      nameserver_group=None, error="Only public DNS names can be discovered")]
-        shown = [r for r in rows if not action or r["action"] == action]
+        labels = dict(create="New", update="Update", unchanged="Unchanged", error="Error")
+        shown = [r for r in rows if not query.strip() or any(query.strip().lower() in str(v).lower()
+                 for v in [r["line"], r["zone"], r["action"], labels[r["action"]], r["notes"],
+                           r["nameserver_group"], r["error"], *(r["tags"] or []), *r["changes"]] if v is not None)]
         return dict(id="imp", created_at=STAMP, expires_at="2026-01-02T04:04:05Z",
                     applied_at=STAMP if applied else None,
                     outcome=dict(created=1, updated=1, skipped=[]) if applied else None,
-                    ignored_columns=["health_score"], summary=dict(create=1, update=1, unchanged=0, error=1, total=3),
-                    rows=shown, offset=0, matching=len(shown), next_offset=None)
+                    ignored_columns=["health_score"],
+                    summary={**{a: sum(r["action"] == a for r in rows) for a in labels}, "total": len(rows)},
+                    rows=shown[offset:offset + 200], offset=offset, matching=len(shown),
+                    next_offset=offset + 200 if offset + 200 < len(shown) else None)
 
     def sign_in(self):
         self.page.goto(f"http://127.0.0.1:{self.server.server_port}/#view=managed")
@@ -164,14 +194,12 @@ class ManagedZones(unittest.TestCase):
         expect(table.locator("tbody tr").first).to_contain_text("alpha.example.")
         table.get_by_role("button", name="Health ▼").click()
         expect(table.locator("tbody tr").first).to_contain_text("bravo.example.")
-        self.page.get_by_role("combobox", name=re.compile("^Health")).select_option("bad")
+        self.page.get_by_label("Search zones").fill("Unhealthy")
         expect(table.locator("tbody tr")).to_have_count(1)
-        self.page.get_by_role("combobox", name=re.compile("^Health")).select_option("")
-        self.page.get_by_label("NS drift only").check()
+        self.page.get_by_label("Search zones").fill("drift")
         expect(table.locator("tbody tr")).to_have_count(1)
         expect(table).to_contain_text("alpha.example.")
-        self.page.get_by_label("NS drift only").uncheck()
-        self.page.get_by_label("Filter").fill("zeta")
+        self.page.get_by_label("Search zones").fill("zeta")
         expect(table.locator("tbody tr")).to_have_count(1)
         expect(table).to_contain_text("bravo.example.")
         export = self.page.get_by_role("link", name="Export CSV")
@@ -180,11 +208,14 @@ class ManagedZones(unittest.TestCase):
     def test_add_edit_and_group(self):
         self.sign_in()
         add = self.page.get_by_role("form", name="Add zone")
+        expect(add).to_have_count(0)
+        self.page.get_by_role("button", name="Add zone", exact=True).click()
         add.get_by_label("Zone").fill("echo.example")
         add.get_by_label("Tags").fill("a; b")
         add.get_by_label("Nameserver group").select_option("Primary")
         add.get_by_role("button", name="Add zone").click()
-        expect(add).to_contain_text("echo.example. added")
+        expect(add).to_have_count(0)
+        expect(self.page.get_by_role("status").filter(has_text="echo.example. added")).to_be_visible()
         post = next(c for c in self.calls if c[0] == "POST" and c[1].endswith("/zones"))
         self.assertEqual(json.loads(post[2]), dict(zone="echo.example", tags=["a", "b"], ns_group_id=GROUP))
         self.page.locator("table.managed-table tbody tr").first.get_by_role("button", name="Edit").click()
@@ -223,7 +254,7 @@ class ManagedZones(unittest.TestCase):
         bulk.get_by_label("Bulk discovery scope").select_option("group")
         bulk.get_by_role("button", name="Discover 1 zone").click()
         expect(bulk.get_by_role("status")).to_be_visible()
-        self.page.get_by_label("Filter").fill("bravo")
+        self.page.get_by_label("Search zones").fill("bravo")
         bulk.get_by_label("Bulk discovery scope").select_option("zones")
         bulk.get_by_role("button", name="Discover 1 zone").click()
         expect(bulk.get_by_role("status")).to_contain_text("0 of 1 zone(s) queued")
@@ -264,7 +295,7 @@ class ManagedZones(unittest.TestCase):
         expect(preview).to_contain_text("Ignored columns: health_score")
         upload = next(c for c in self.calls if c[0] == "POST" and c[1].endswith("/imports"))
         self.assertEqual(upload[2], csv)
-        preview.get_by_role("button", name="Error (1)").click()
+        preview.get_by_label("Search preview").fill("error")
         expect(preview.locator("tbody tr")).to_have_count(1)
         expect(preview).to_contain_text("Only public DNS names")
         preview.get_by_role("button", name="Apply 1 new and 1 updated zones").click()
@@ -277,6 +308,179 @@ class ManagedZones(unittest.TestCase):
         self.page.get_by_role("button", name="Add to Ops").click()
         expect(self.page.get_by_role("link", name="Managed in Ops →")).to_be_visible()
         self.assertIn(ZONE, self.zones[-1]["zone"])
+
+    def test_column_visibility_persistence_isolation_and_no_wrap(self):
+        self.zones[0]["notes"] = "Long note " * 25
+        self.sign_in()
+        frame = self.page.get_by_role("region", name="managed-zones table", exact=True)
+        frame.get_by_text("Columns", exact=True).click()
+        columns = frame.get_by_role("group", name="Visible columns")
+        columns.get_by_label("Registrar", exact=True).uncheck()
+        expect(frame.get_by_role("columnheader", name="Registrar", exact=True)).to_have_count(0)
+        expect(frame.locator("tbody tr").first.locator("td").nth(7)).to_be_hidden()
+        self.page.get_by_label("Search zones").fill("zeta")
+        expect(frame.locator("tbody tr")).to_have_count(1)
+        self.page.reload()
+        expect(frame.get_by_role("columnheader", name="Registrar", exact=True)).to_have_count(0)
+        frame.get_by_text("Columns", exact=True).click()
+        columns.get_by_role("button", name="Reset columns").click()
+        expect(frame.get_by_role("columnheader", name="Registrar", exact=True)).to_be_visible()
+        for checkbox in columns.get_by_role("checkbox").all()[1:]:
+            checkbox.uncheck()
+        expect(columns.get_by_role("checkbox").first).to_be_disabled()
+        columns.get_by_role("button", name="Reset columns").click()
+        frame.get_by_text("Columns", exact=True).click()
+        for width in (1280, 390):
+            self.page.set_viewport_size(dict(width=width, height=844))
+            scroller = frame.get_by_role("region", name="Scrollable table")
+            self.assertTrue(scroller.evaluate("el => el.scrollWidth > el.clientWidth"))
+            scroller.evaluate("el => el.scrollLeft = el.scrollWidth")
+            self.assertGreater(scroller.evaluate("el => el.scrollLeft"), 0)
+            self.assertTrue(self.page.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+            self.assertEqual(frame.locator("td").first.evaluate("el => getComputedStyle(el).whiteSpace"), "nowrap")
+            self.assertEqual(frame.locator(".note").evaluate("el => getComputedStyle(el).display"), "inline")
+            self.assertEqual(frame.locator(".row-actions").first.evaluate("el => getComputedStyle(el).flexWrap"), "nowrap")
+        self.page.get_by_role("tab", name="Nameserver groups").click()
+        groups = self.page.get_by_role("region", name="nameserver-groups table", exact=True)
+        expect(groups.get_by_role("columnheader", name="Nameservers", exact=True)).to_be_visible()
+        groups.get_by_text("Columns", exact=True).click()
+        groups.get_by_label("Nameservers", exact=True).uncheck()
+        self.page.get_by_role("tab", name="Zones", exact=True).click()
+        expect(frame.get_by_role("columnheader", name="NS", exact=True)).to_be_visible()
+
+    def test_panel_focus_cancel_error_and_success(self):
+        self.sign_in()
+        self.page.set_viewport_size(dict(width=390, height=844))
+        opener = self.page.get_by_role("button", name="Add zone", exact=True)
+        expect(self.page.get_by_role("dialog")).to_have_count(0)
+        opener.click()
+        dialog = self.page.get_by_role("dialog", name="Add zone")
+        expect(dialog).to_be_visible()
+        self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement)"))
+        for _ in range(10):
+            self.page.keyboard.press("Tab")
+            self.assertTrue(dialog.evaluate("el => el.contains(document.activeElement) || document.activeElement === document.body"))
+        self.assertLessEqual(dialog.bounding_box()["width"], 390)
+        dialog.get_by_label("Zone", exact=True).fill("preserved.example")
+        self.fail_add = True
+        dialog.get_by_role("button", name="Add zone", exact=True).click()
+        expect(dialog.get_by_role("alert")).to_contain_text("Zone could not be added")
+        expect(dialog.get_by_label("Zone", exact=True)).to_have_value("preserved.example")
+        self.page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(opener).to_be_focused()
+        opener.click()
+        expect(dialog.get_by_label("Zone", exact=True)).to_have_value("")
+        dialog.get_by_role("button", name="Add zone", exact=True).click()
+        self.assertFalse(any(c[0] == "POST" and c[1].endswith("/zones") and "preserved" not in c[2] for c in self.calls))
+        self.fail_add = False
+        dialog.get_by_label("Zone", exact=True).fill("saved.example")
+        dialog.get_by_role("button", name="Add zone", exact=True).click()
+        expect(dialog).to_have_count(0)
+        expect(self.page.locator("table.managed-table")).to_contain_text("saved.example.")
+        expect(opener).to_be_focused()
+
+    def test_invalid_and_unwritable_column_storage_is_explicit(self):
+        self.sign_in()
+        self.page.evaluate("localStorage.setItem('explorer.columns.managed-zones', 'invalid-json')")
+        self.page.reload()
+        frame = self.page.get_by_role("region", name="managed-zones table", exact=True)
+        expect(frame.get_by_role("alert")).to_contain_text("Column preferences could not be loaded")
+        expect(frame.get_by_role("columnheader", name="Registrar", exact=True)).to_be_visible()
+        frame.get_by_text("Columns", exact=True).click()
+        frame.get_by_role("button", name="Reset columns").click()
+        expect(frame.get_by_role("alert")).to_have_count(0)
+        self.page.evaluate("""() => {Storage.prototype.setItem = () => {throw new DOMException('Storage blocked', 'SecurityError')}}""")
+        frame.get_by_label("Registrar", exact=True).uncheck()
+        expect(frame.get_by_role("alert")).to_contain_text("Column preferences could not be saved")
+        expect(frame.get_by_role("columnheader", name="Registrar", exact=True)).to_have_count(0)
+
+    def test_empty_organization_and_invitation_panels(self):
+        self.has_org = False
+        self.user = "ops@example.org"
+        self.page.goto(f"http://127.0.0.1:{self.server.server_port}/#view=managed")
+        expect(self.page.get_by_role("form", name="New organization")).to_have_count(0)
+        self.page.get_by_role("button", name="New organization").click()
+        dialog = self.page.get_by_role("dialog", name="New organization")
+        dialog.get_by_label("Organization name").fill("New Ops")
+        dialog.get_by_role("button", name="Create organization").click()
+        expect(dialog).to_have_count(0)
+        expect(self.page.get_by_role("heading", name="New Ops", exact=True)).to_be_visible()
+        self.page.get_by_role("tab", name="Members", exact=True).click()
+        expect(self.page.get_by_role("form", name="Create invitation")).to_have_count(0)
+        self.page.get_by_role("button", name="Invite member").click()
+        invite = self.page.get_by_role("dialog", name="Invite member")
+        invite.get_by_label("Role").select_option("owner")
+        invite.get_by_label("Valid for (days)").fill("3")
+        invite.get_by_role("button", name="Create invitation link").click()
+        expect(invite.get_by_role("status")).to_contain_text("one-use-token")
+        expect(invite.get_by_role("button", name="Copy", exact=True)).to_be_visible()
+        self.page.evaluate("Object.defineProperty(navigator, 'clipboard', {value: undefined, configurable: true})")
+        invite.get_by_role("button", name="Copy", exact=True).click()
+        expect(invite.get_by_role("alert")).to_contain_text("copy the link manually")
+        expect(invite.get_by_role("status")).to_contain_text("one-use-token")
+        invite.get_by_role("button", name="Done", exact=True).click()
+        expect(invite).to_have_count(0)
+        created = next(c for c in self.calls if c[0] == "POST" and c[1].endswith("/invitations"))
+        self.assertEqual(json.loads(created[2]), dict(role="owner", days=3))
+
+    def test_member_has_no_invitation_action(self):
+        self.role = "member"
+        self.sign_in()
+        self.page.get_by_role("tab", name="Members", exact=True).click()
+        expect(self.page.get_by_role("columnheader", name="Email", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("button", name="Invite member")).to_have_count(0)
+        expect(self.page.get_by_role("form", name="Rename organization")).to_have_count(0)
+
+    def test_import_search_pagination_failure_and_apply_scope(self):
+        self.import_rows = [dict(line=i + 2, zone=f"zone-{i}.example.", action="create", changes=[],
+                                tags=["shared"], notes=None, nameserver_group=None, error=None) for i in range(405)]
+        self.import_rows[-1]["zone"] = "needle.example."
+        self.sign_in()
+        self.page.get_by_role("tab", name="Import CSV").click()
+        self.page.get_by_label("…or paste CSV").fill("zone\nexample.net\n")
+        self.page.get_by_role("button", name="Preview import", exact=True).click()
+        preview = self.page.get_by_role("region", name="Import preview")
+        expect(preview.locator("tbody tr")).to_have_count(200)
+        search = preview.get_by_label("Search preview")
+        search.fill("shared")
+        preview.get_by_role("button", name="Next", exact=True).click()
+        expect(preview.locator("tbody tr").first).to_contain_text("zone-200.example.")
+        search.fill("  NEEDLE  ")
+        expect(preview.locator("tbody tr")).to_have_count(1)
+        expect(preview.locator("tbody tr")).to_contain_text("needle.example.")
+        request = [c[1] for c in self.calls if "/imports/imp" in c[1]]
+        self.assertTrue(request)
+        self.fail_preview = True
+        search.fill("failed")
+        expect(preview.get_by_role("alert")).to_contain_text("Preview search unavailable")
+        expect(preview.locator("tbody tr")).to_have_count(0)
+        self.fail_preview = False
+        search.fill("needle")
+        expect(preview.locator("tbody tr")).to_have_count(1)
+        preview.get_by_role("button", name="Apply 405 new and 0 updated zones").click()
+        expect(preview).to_contain_text("Applied:")
+        expect(search).to_have_value("needle")
+        expect(preview.locator("tbody tr")).to_have_count(1)
+        applied = next(c for c in self.calls if c[0] == "POST" and c[1].endswith("/apply"))
+        self.assertEqual(applied[2], "")
+
+    def test_import_search_ignores_stale_response(self):
+        self.sign_in()
+        self.page.get_by_role("tab", name="Import CSV").click()
+        self.page.get_by_label("…or paste CSV").fill("zone\nexample.net\n")
+        self.page.get_by_role("button", name="Preview import", exact=True).click()
+        preview = self.page.get_by_role("region", name="Import preview")
+        expect(preview.locator("tbody tr")).to_have_count(3)
+        search = preview.get_by_label("Search preview")
+        with self.page.expect_request(re.compile(r"q=slow")):
+            search.fill("slow")
+        search.fill("error")
+        expect(preview.locator("tbody tr")).to_have_count(1)
+        self.held_preview.fulfill(json=self.preview(applied=False))
+        expect(search).to_have_value("error")
+        expect(preview.locator("tbody tr")).to_have_count(1)
+        expect(preview.locator("tbody tr")).to_contain_text("localhost")
 
 
 if __name__ == "__main__":

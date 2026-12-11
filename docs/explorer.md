@@ -1,7 +1,7 @@
 # Search zones and nameservers
 
-The explorer is separate from the administration console and Grafana. It is
-opt-in, needs no visitor account for searching, and listens on
+The explorer is separate from the administration console and Grafana. It starts
+with the default Compose stack, needs no visitor account for searching, and listens on
 **http://127.0.0.1:8081/**. Optional explorer accounts add
 [managed zones](#accounts-and-managed-zones) for organizations.
 The [interactive API reference](http://127.0.0.1:8081/api/docs) is served by
@@ -11,18 +11,21 @@ process without an HTTP listener.
 ## Start it
 
 Set `GDO_EXPLORER_DB_PASSWORD` and `GDO_EXPLORER_WORKER_PASSWORD` to different
-random secrets in the private `.env` used by the existing stack. These are
+random secrets in the private `.env` used by the existing stack (local development
+falls back to `explorer_dev` and `explorer_worker_dev`). These are
 database role passwords, not user accounts. Keep the existing Compose project
 name and volumes. From the project root:
 
 ```sh
-docker compose -p gdo-mvp -f compose.yaml -f compose.explorer.yaml up -d --build
+docker compose -p gdo-mvp up -d --build
 ```
 
 For Podman use `podman-compose` in place of `docker compose`. Rebuild the base
-app/migration image too when upgrading an existing deployment. Open the explorer,
-choose **Zone** or **Nameserver**, and enter a DNS name. Existing results appear
-immediately. A first submitted search requests discovery; **Rediscover** queues
+app/migration image too when upgrading an existing deployment. Open the explorer
+and enter a DNS name in the single search box; stored zones and nameservers both
+appear as you type. Submitting a name opens its exact stored match. An unknown name
+offers **Discover … as zone** and **Discover … as nameserver**; choosing one requests
+discovery; **Rediscover** queues
 fresh measurements. Hints, ordinary reads and shared run links never send probes.
 Run `GET /api/v1/history?kind=zone&name=...` to find previous run IDs and pass
 `run_id` to the detail endpoint to inspect that observation rather than the latest.
@@ -33,9 +36,9 @@ A zone opens on these tabs:
 
 | Tab | Shows |
 |-----|-------|
-| Summary | Default tab. Zone health score and grade, test coverage, the failed and warning tests, per-category scores, key facts (delegation path, addresses, SOA serial, median response, DNSSEC algorithms, DS, denial of existence, registrar, expiry) and a nameserver table. Outcome and category entries open **Tests** with that filter applied. |
+| Summary | Default tab. Zone health score and grade, test coverage, the failed and warning tests, per-category scores, key facts (delegation path, addresses, SOA serial, median response, DNSSEC algorithms, DS, denial of existence, registrar, expiry) and a nameserver table. Outcome and category entries open **Tests** with the visible search filled in. |
 | Delegation graph | Every zone cut recorded by the run, laid out from `.` down to the zone. Select a zone or nameserver for details and a link to its own view. |
-| Tests | Zonemaster-related cases with the health score, filters by outcome and category, coverage gaps, and expandable supporting evidence. Uses only the selected snapshot, including the conformance probes, name/PTR/ASN lookups and DNSSEC profile collected during discovery; opening the tab sends no queries. |
+| Tests | Zonemaster-related cases with the health score, one text search, coverage gaps, and expandable supporting evidence. Search by test ID, category, outcome, finding or evidence; **Issues** shows failed and warning checks. Clear the search to include every test, including not-tested cases. Uses only the selected snapshot, including the conformance probes, name/PTR/ASN lookups and DNSSEC profile collected during discovery; opening the tab sends no queries. |
 | Nameservers | Summary metrics (servers, addresses, median, fastest and slowest response), zone-wide findings, and one card per nameserver with each address's direct SOA check. |
 | DNSSEC | A summary of the RRSIGs the validator received, with their attributes and validity windows, plus the validator's chain of trust grouped by zone, with the validator version, trust-anchor digest and a digest of each response it checked. |
 | RDAP | Registration collected with the selected zone discovery: registry, registrar, registered nameservers, DNSSEC metadata and HTTP status details. No separate lookup action. |
@@ -51,6 +54,22 @@ the same **Delegation graph**, **DNSSEC**, **Evidence** and **History** tabs.
 newer run that only passed through it (for example a nameserver lookup that
 crossed its zone) appears in **History** but does not replace the latest view,
 because only targeted runs carry validation and direct server checks.
+
+### Tables and search
+
+Tables keep cell values on one line without truncation. Scroll a table sideways
+when its columns do not fit; the scroll area can also receive keyboard focus.
+Open **Columns** to choose visible columns or **Reset columns** to restore them
+all. At least one column stays visible. Choices are remembered per table type
+in this browser, across organizations and snapshots; only column preferences,
+not row data, are saved. If browser storage is unavailable, an error is shown
+and column selection still works for the current view.
+
+Existing list filters use one case-insensitive text search instead of dropdowns
+or multi-select chips. Searches include hidden-column values. The relationship
+list in **Delegation graph** searches relationship types, names and addresses.
+The public **Zone / Nameserver** selector, organization chooser and action/form
+selectors remain: they select context or configure an action, not search filters.
 
 ### Delegation graph legend
 
@@ -315,10 +334,20 @@ public.
 
 | Tab | Shows |
 |-----|-------|
-| Zones | One row per zone: health score and grade, failed/warning counts, DNSSEC status, nameserver count, SOA serial(s), median response, registrar, registration expiry, last discovery, nameserver group with its conformance score and drift, tags and notes. Columns sort; a filter matches zone, tag, note, registrar or group; health level and "NS drift only" narrow the list. **Export CSV** downloads the whole list. Rows can be edited, rediscovered or removed. **Bulk discovery** rediscovers all zones of the organization, the zones with one tag, the zones assigned to one nameserver group, or the rows the current filter shows (see below). |
+| Zones | One row per zone: health score and grade, failed/warning counts, DNSSEC status, nameserver count, SOA serial(s), median response, registrar, registration expiry, last discovery, nameserver group with its conformance score and drift, tags and notes. Columns sort; one text search matches zone, tag, note, registrar, group or status (for example **Unhealthy**, **bogus** or **drift**). **Export CSV** downloads the whole list. Rows can be edited, rediscovered or removed. **Bulk discovery** rediscovers all zones of the organization, the zones with one tag, the zones assigned to one nameserver group, or the rows the current search shows (see below). |
 | Nameserver groups | Expected delegations, see below. |
 | Import CSV | Upload or paste a CSV, review the preview, then apply. |
 | Members | Members, roles, invitation links, password change and (owners) deletion. |
+
+**New organization**, **Add zone**, **New group** and **Invite member** open
+forms in a right-side panel only when selected. Zone and group **Edit** actions
+use the same panel. Close, Cancel or Escape dismisses it and returns focus to
+the action; on small screens the panel fills the width. Dismissal is disabled
+while a save is in flight to prevent ambiguous or duplicate submissions. Errors keep the form
+and entered values visible. Successful saves refresh the list. A newly created
+invitation link stays in the panel for copying until deliberately dismissed;
+the token cannot be retrieved again afterward. Invitation creation remains
+owner-only.
 
 Managed zones are rediscovered automatically when their latest run is older
 than `GDO_EXPLORER_MANAGED_INTERVAL` hours (default 24). Newly added zones
@@ -346,6 +375,14 @@ the root zone, duplicates and unknown groups are reported per line and skipped.
 The preview stays available for one hour; applying it twice has no further
 effect. Files are limited by `GDO_EXPLORER_IMPORT_MAX_BYTES` (default 2 MiB),
 and an organization by `GDO_EXPLORER_ORG_ZONE_LIMIT` zones (default 1000).
+
+The preview has one text search for zone, action (**New**, **Update**,
+**Unchanged**, **Error**), tags, notes, group, changes or error details. It
+searches the entire preview before pagination, not just the visible page.
+Changing the search returns to the first page. Search does not restrict
+**Apply**: applying still processes all valid new and updated rows.
+`GET /api/v1/orgs/{org_id}/imports/{import_id}?q=...&offset=0` accepts up to
+200 search characters; the existing `action` API parameter remains supported.
 
 The export adds `health_score`, `health_grade`, `failed`, `warnings`,
 `inconclusive`, `dnssec`, `nameservers`, `soa_serial`, `median_ms`,
@@ -426,7 +463,7 @@ command prompts for the new password (at least 12 characters) and signs the
 user out everywhere:
 
 ```sh
-docker compose -p gdo-mvp -f compose.yaml -f compose.explorer.yaml exec -it explorer \
+docker compose -p gdo-mvp exec -it explorer \
   python -m apps.explorer_api.accounts reset-password user@example.org
 ```
 
