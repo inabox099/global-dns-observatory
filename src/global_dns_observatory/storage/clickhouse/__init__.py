@@ -1,0 +1,1 @@
+"""ClickHouse historical observation adapter."""

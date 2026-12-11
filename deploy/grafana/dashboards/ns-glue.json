@@ -1,0 +1,322 @@
+{
+  "uid": "gdo-ns-glue",
+  "title": "DNS Observatory - NS and Glue",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "10s",
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "target",
+        "type": "constant",
+        "query": "example.com.",
+        "current": {
+          "text": "example.com.",
+          "value": "example.com."
+        }
+      },
+      {
+        "name": "run_id",
+        "type": "query",
+        "datasource": {
+          "type": "postgres",
+          "uid": "observatory-postgres"
+        },
+        "query": "SELECT run_id AS __text, run_id AS __value FROM observatory.run_status WHERE probe_type='dns_trace' AND target=${target:sqlstring} ORDER BY created_at DESC LIMIT 100",
+        "refresh": 1,
+        "includeAll": false
+      },
+      {
+        "name": "scope",
+        "type": "textbox",
+        "query": "example.com.",
+        "current": {
+          "text": "example.com.",
+          "value": "example.com."
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "table",
+      "title": "Run status and history export",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 5
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT * FROM observatory.run_status WHERE probe_type='dns_trace' AND target=${target:sqlstring} AND run_id=${run_id:sqlstring}"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Current parent / child NS records (all observed members)",
+      "gridPos": {
+        "x": 0,
+        "y": 5,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT zone,role,owner,value AS nameserver,endpoint,ttl,observed_at,run_id,measurement_id FROM observatory.ns_glue_current WHERE target=${target:sqlstring} AND zone=${scope:sqlstring} AND role IN ('parent_ns','child_ns') ORDER BY role,value"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Current referral glue - not independently resolved addresses",
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 24,
+        "h": 8
+      },
+      "description": "Empty is not proof of missing evidence. Check run completeness, scope evidence, and trace history below.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT parent_zone,zone AS delegated_zone,owner AS nameserver,rrtype,value AS address,ttl,endpoint,observed_at,run_id FROM observatory.ns_glue_current WHERE target=${target:sqlstring} AND zone=${scope:sqlstring} AND role='glue' ORDER BY owner,rrtype,value"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Independently resolved and untrusted additional addresses",
+      "gridPos": {
+        "x": 0,
+        "y": 21,
+        "w": 24,
+        "h": 7
+      },
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT zone,role,owner,rrtype,value,ttl,endpoint,observed_at FROM observatory.ns_glue_current WHERE target=${target:sqlstring} AND role IN ('resolved','additional') ORDER BY role,owner"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Run query attempts and dependency branches (ClickHouse)",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 24,
+        "h": 10
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "observatory-clickhouse"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "table",
+          "editorType": "sql",
+          "rawSql": "SELECT event_at, JSONExtractString(payload,'attempt','branch') AS branch, JSONExtractString(payload,'attempt','qname') AS qname, JSONExtractString(payload,'attempt','qtype') AS qtype, JSONExtractString(payload,'attempt','endpoint') AS endpoint, JSONExtractString(payload,'attempt','transport') AS transport, JSONExtractString(payload,'attempt','outcome') AS outcome, JSONExtractRaw(payload,'attempt','rcode') AS rcode, JSONExtractFloat(payload,'attempt','duration_ms') AS duration_ms, JSONExtractString(payload,'attempt','error') AS error FROM observatory.trace_events_read WHERE kind='attempt' AND target=${target:sqlstring} AND task_id=toUUIDOrNull(${run_id:sqlstring}) AND event_at>=now()-INTERVAL 30 DAY ORDER BY event_at"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Run evidence and completeness",
+      "gridPos": {
+        "x": 0,
+        "y": 38,
+        "w": 24,
+        "h": 8
+      },
+      "datasource": {
+        "type": "grafana-clickhouse-datasource",
+        "uid": "observatory-clickhouse"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "queryType": "table",
+          "editorType": "sql",
+          "rawSql": "SELECT event_at, JSONExtractString(payload,'result','completeness') AS completeness, JSONExtractString(payload,'result','reason') AS reason, JSONExtractRaw(payload,'result','scope_complete') AS complete_scopes, JSONExtractRaw(payload,'result','records') AS observed_records FROM observatory.trace_results_complete WHERE target=${target:sqlstring} AND task_id=toUUIDOrNull(${run_id:sqlstring}) AND event_at>=now()-INTERVAL 30 DAY ORDER BY event_at"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Nameserver comparison and directly observed endpoints",
+      "gridPos": {
+        "x": 0,
+        "y": 46,
+        "w": 24,
+        "h": 8
+      },
+      "description": "Directly observed means at least one associated endpoint supplied an authoritative response for this zone. address_status explains missing addresses; per-address checks, anycast and NSID evidence are on the Nameservers dashboard.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT * FROM observatory.nameserver_review WHERE target=${target:sqlstring} AND zone=${scope:sqlstring} ORDER BY nameserver"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "address_status"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "glue": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "resolved": {
+                        "color": "green",
+                        "index": 1
+                      },
+                      "glue+resolved": {
+                        "color": "green",
+                        "index": 2
+                      },
+                      "not_attempted": {
+                        "color": "orange",
+                        "index": 3
+                      },
+                      "lookup_failed": {
+                        "color": "red",
+                        "index": 4
+                      },
+                      "no_address": {
+                        "color": "red",
+                        "index": 5
+                      },
+                      "missing_glue_in_bailiwick": {
+                        "color": "red",
+                        "index": 6
+                      },
+                      "glue_other_zone": {
+                        "color": "green",
+                        "index": 7
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "id": 9,
+      "type": "table",
+      "title": "Scope completeness - complete_empty glue is valid",
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 24,
+        "h": 8
+      },
+      "description": "No rows means unavailable evidence, never an empty proven record set.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT * FROM observatory.scope_status WHERE target=${target:sqlstring} AND zone=${scope:sqlstring} ORDER BY role,endpoint"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "Reading the evidence",
+      "gridPos": {
+        "x": 0,
+        "y": 62,
+        "w": 24,
+        "h": 5
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "Current-state panels preserve prior conclusive observations; their run IDs may differ from the selected run. History panels show only the selected run. Results appear in ClickHouse only after their manifest and all supporting events are present. A complete glue scope with zero glue rows means no glue was supplied, not a failed lookup. An absent scope means evidence is unavailable. Only queried endpoints are directly observed; an NS listing does not prove that every server works. Change **scope** explicitly to inspect a dependency delegation."
+      }
+    }
+  ],
+  "tags": [
+    "gdo"
+  ],
+  "links": [
+    {
+      "title": "Nameservers",
+      "type": "link",
+      "url": "/d/gdo-nameservers?var-target=${target}",
+      "icon": "dashboard"
+    }
+  ]
+}

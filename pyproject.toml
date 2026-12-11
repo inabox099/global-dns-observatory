@@ -1,0 +1,63 @@
+[build-system]
+requires = ["setuptools>=84"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "global-dns-observatory"
+version = "0.1.0"
+description = "Provenance-aware inventory of public DNS zones and nameservers"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = [
+  "presolv==0.2.1",
+  "dnspython>=2.9,<3",
+  "pydantic>=2.14,<3",
+  "psycopg[binary]>=3.3,<4",
+  "aio-pika>=10.2,<11",
+  "clickhouse-connect>=1.13,<2",
+  "PyYAML>=6.0.4,<7",
+  "httpx2>=2.17,<3",
+]
+
+[project.optional-dependencies]
+admin = ["fastapi==0.165.0", "uvicorn==0.55.0"]
+dev = ["pyright==1.1.414"]
+
+[tool.pyright]
+include = ["src", "apps"]
+venvPath = "."
+venv = ".venv"
+pythonVersion = "3.14"
+
+[project.scripts]
+observatory = "apps.cli.main:main"
+observatory-scheduler = "apps.scheduler.main:main"
+observatory-worker = "apps.worker.main:main"
+observatory-ingestion = "apps.ingestion.main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src", "apps" = "apps"}
+packages = [
+  "apps",
+  "apps.admin_api",
+  "apps.cli",
+  "apps.explorer_api",
+  "apps.scheduler",
+  "apps.worker",
+  "apps.ingestion",
+  "global_dns_observatory",
+  "global_dns_observatory.contracts",
+  "global_dns_observatory.discovery",
+  "global_dns_observatory.probes",
+  "global_dns_observatory.probes.rate_limit",
+  "global_dns_observatory.probes.dns_trace",
+  "global_dns_observatory.storage",
+  "global_dns_observatory.storage.postgres",
+  "global_dns_observatory.storage.clickhouse",
+  "global_dns_observatory.sweep",
+  "global_dns_observatory.transport",
+  "global_dns_observatory.transport.rabbitmq",
+]
+
+[tool.setuptools.package-data]
+"apps.explorer_api" = ["validator.conf"]

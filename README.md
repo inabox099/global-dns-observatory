@@ -1,0 +1,91 @@
+# Global DNS Observatory
+
+Trace public DNS delegations and review the evidence behind each finding.
+The observatory records which servers returned parent and child NS records,
+which addresses came from glue or independent lookups, and which target
+nameserver addresses answered authoritatively.
+
+- **Operator stack:** Run a bounded DNS trace or request a sweep across
+  IANA's TLD list with RDAP enrichment. Review current inventory and run
+  history in Grafana.
+- **Optional explorer:** Search for public zones and nameservers without
+  adding them to the operator inventory.
+- **Optional admin console:** Manage inventory, zone groups, and recurring
+  probe schedules.
+
+The base stack does not initiate DNS probes on startup or enable recurring
+schedules. The operator CLI ships with a fixed primary target (`example.com.`)
+and sweep label (`example`), defined in [targets.py](src/global_dns_observatory/sweep/targets.py).
+The explorer has a separate discovery workflow and is not limited to those names.
+
+## Quickstart
+
+You need Docker with Compose or Podman with `podman-compose`. Python is already
+included in the application image; you do not need a local Python install to
+run the stack. A live trace requires outbound UDP and TCP port 53.
+
+From the project root:
+
+```sh
+test -e .env || cp .env.example .env
+docker compose -p gdo-mvp up -d --build
+docker compose -p gdo-mvp ps -a
+```
+
+For Podman, substitute `podman-compose` for `docker compose` throughout.
+Keep the same project name to reuse the same volumes. The one-shot `migrate`
+service should exit with code 0; wait for the other services to become healthy
+before using `--no-deps`. Check `docker compose -p gdo-mvp logs migrate` if
+the migration fails. If you already have data from an older deployment,
+see the [upgrade guide](docs/operations.md#upgrading-the-service-stack) first.
+
+Apply the bundled starter inventory, then request one trace:
+
+```sh
+docker compose -p gdo-mvp --profile tools run -T --rm --no-deps cli \
+  inventory apply /app/config/inventory.example.yaml
+docker compose -p gdo-mvp --profile tools run -T --rm --no-deps cli \
+  probe run example.com. --type dns_trace --wait --request-key my-first-run
+```
+
+Applying inventory does not send DNS queries. Reuse the request key to retry
+an uncertain submission; choose a new key for an intentional new run. If the
+wait times out, check the existing run with `probe status RUN_ID` rather than
+submitting it again.
+
+Open the [NS and Glue dashboard](http://localhost:3000/d/gdo-ns-glue) or follow
+the filtered link printed by the CLI. The example Grafana login is `admin` /
+`admin_dev`. The published ports bind to loopback; the sample credentials are
+for local development only. Replace them before exposing any service.
+
+To stop the stack without deleting data, run `docker compose -p gdo-mvp down`.
+Do not add `-v` unless you intend to delete its volumes.
+
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [Operator guide](docs/operations.md) | Sweeps, authorized policy probes, dashboards, recovery, and upgrades |
+| [DNS explorer](docs/explorer.md) | Zone and nameserver search, DNSSEC, and managed zones |
+| [Admin console](docs/admin.md) | Inventory, recurring schedules, and authorization policy |
+| [Architecture](docs/architecture.md) and [database](docs/database.md) | Service boundaries, storage, and data flow |
+| [Design spec](docs/spec.md), [discovery](docs/discovery.md), and [probes](docs/probes.md) | Design details and planned work |
+
+## Development
+
+Use Python 3.14 or newer. From the project root:
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r requirements-admin.lock
+.venv/bin/python -m pip install --no-deps -e .
+.venv/bin/python -m unittest discover -s tests/unit -v
+```
+
+For optional type checking, install `.[dev]` with pip and run
+`.venv/bin/python -m pyright`. See [integration tests](tests/integration/README.md)
+for the disposable service setup.
+
+The process entry points are in [`apps/`](apps/), shared Python code in
+[`src/global_dns_observatory/`](src/global_dns_observatory/), the React frontends
+in [`web/`](web/), and database and dashboard provisioning in [`deploy/`](deploy/).

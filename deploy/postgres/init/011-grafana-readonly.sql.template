@@ -1,0 +1,9 @@
+CREATE ROLE grafana_ro LOGIN PASSWORD :'grafana_db_password';
+GRANT CONNECT ON DATABASE observatory TO grafana_ro;
+
+CREATE SCHEMA IF NOT EXISTS observatory AUTHORIZATION observatory;
+REVOKE CREATE ON SCHEMA observatory FROM PUBLIC;
+GRANT USAGE ON SCHEMA observatory TO grafana_ro;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE observatory IN SCHEMA observatory
+  GRANT SELECT ON TABLES TO grafana_ro;

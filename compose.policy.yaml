@@ -1,0 +1,17 @@
+# Optional override: create and populate the operator-owned policy directory first.
+services:
+  scheduler:
+    environment:
+      GDO_POLICY_CONFIG: /policy/policy.yaml
+    volumes:
+      - ${GDO_POLICY_DIR:-./local-policy}:/policy:ro
+  cli:
+    environment:
+      GDO_POLICY_CONFIG: /policy/policy.yaml
+    volumes:
+      - ${GDO_POLICY_DIR:-./local-policy}:/policy:ro
+  worker:
+    environment:
+      GDO_POLICY_CONFIG: /policy/policy.yaml
+    volumes:
+      - ${GDO_POLICY_DIR:-./local-policy}:/policy:ro

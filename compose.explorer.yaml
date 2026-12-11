@@ -1,0 +1,36 @@
+x-explorer: &explorer
+  image: localhost/gdo-explorer:local
+  build:
+    context: .
+    dockerfile: Dockerfile.explorer
+  init: true
+  read_only: true
+  restart: on-failure:5
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  migrate:
+    environment:
+      GDO_EXPLORER_DB_PASSWORD: ${GDO_EXPLORER_DB_PASSWORD:?Set a separate explorer API database password}
+      GDO_EXPLORER_WORKER_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:?Set a separate explorer worker database password}
+  explorer:
+    <<: *explorer
+    ports:
+      - "127.0.0.1:8081:8081"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: gdo_explorer_api
+      POSTGRES_PASSWORD: ${GDO_EXPLORER_DB_PASSWORD}
+  explorer-worker:
+    <<: *explorer
+    command: ["python", "-m", "apps.explorer_api.worker"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: gdo_explorer_worker
+      POSTGRES_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD}
+      ROOT_HINTS: /app/config/root-hints.txt

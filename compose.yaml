@@ -1,0 +1,175 @@
+x-app: &app
+  build: .
+  image: localhost/gdo-app:local
+  init: true
+  restart: on-failure:5
+  environment: &app-env
+    POSTGRES_HOST: postgres
+    POSTGRES_USER: observatory_runtime
+    POSTGRES_PASSWORD: ${POSTGRES_RUNTIME_PASSWORD:-runtime_dev}
+    RABBITMQ_HOST: rabbitmq
+    RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-observatory}
+    RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-observatory_dev}
+    CLICKHOUSE_HOST: clickhouse
+    CLICKHOUSE_USER: observatory_export
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_EXPORT_PASSWORD:-export_dev}
+    GRAFANA_URL: http://localhost:3000
+    ROOT_HINTS: /app/config/root-hints.txt
+
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_DB: observatory
+      POSTGRES_USER: observatory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-observatory_dev}
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-grafana_dev}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      # PostgreSQL 18+ images keep PGDATA in /var/lib/postgresql/<major>/docker.
+      # The pre-19 `postgres_data` volume is not mounted; see docs/operations.md.
+      - postgres_cluster:/var/lib/postgresql
+      - ./deploy/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./deploy/postgres/migrations:/migrations:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  rabbitmq:
+    image: rabbitmq:4.4-management-alpine
+    # RabbitMQ stores state per node name (rabbit@<hostname>); a fixed hostname
+    # keeps durable queues and messages across container re-creation.
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-observatory}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-observatory_dev}
+    ports:
+      - "127.0.0.1:5672:5672"
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmq_node:/var/lib/rabbitmq
+    healthcheck:
+      # Run as the broker user: a root CLI call before first boot would create a
+      # root-owned .erlang.cookie that the broker cannot read (eacces).
+      test: ["CMD", "su-exec", "rabbitmq", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.8-alpine
+    environment:
+      CLICKHOUSE_DB: observatory
+      CLICKHOUSE_USER: observatory
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-observatory_dev}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user observatory --password \"$${CLICKHOUSE_PASSWORD}\" --query 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin_dev}
+      GRAFANA_DB_PASSWORD: ${GRAFANA_DB_PASSWORD:-grafana_dev}
+      GRAFANA_CH_PASSWORD: ${GRAFANA_CH_PASSWORD:-grafana_ch_dev}
+      GF_PLUGINS_PREINSTALL_SYNC: grafana-clickhouse-datasource@4.24.0
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["observatory", "migrate"]
+    environment:
+      <<: *app-env
+      POSTGRES_USER: observatory
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-observatory_dev}
+      POSTGRES_RUNTIME_PASSWORD: ${POSTGRES_RUNTIME_PASSWORD:-runtime_dev}
+      CLICKHOUSE_USER: observatory
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-observatory_dev}
+      CLICKHOUSE_EXPORT_PASSWORD: ${CLICKHOUSE_EXPORT_PASSWORD:-export_dev}
+      GRAFANA_CH_PASSWORD: ${GRAFANA_CH_PASSWORD:-grafana_ch_dev}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+
+  cli:
+    <<: *app
+    restart: "no"
+    profiles: ["tools"]
+    entrypoint: ["observatory"]
+    command: ["--help"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  scheduler:
+    <<: *app
+    command: ["observatory-scheduler"]
+    healthcheck: &app-health
+      test: ["CMD", "python", "-c", "import time; from pathlib import Path; assert time.time()-Path('/tmp/gdo-ready').stat().st_mtime<20"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  worker:
+    <<: *app
+    command: ["observatory-worker"]
+    healthcheck: *app-health
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-observatory}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-observatory_dev}
+      ROOT_HINTS: /app/config/root-hints.txt
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+  ingestion:
+    <<: *app
+    command: ["observatory-ingestion"]
+    healthcheck: *app-health
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_cluster:
+  rabbitmq_node:
+  clickhouse_data:
+  grafana_data:

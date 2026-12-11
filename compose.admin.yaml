@@ -1,0 +1,29 @@
+# Opt in by adding -f compose.admin.yaml; the default stack has no admin listener.
+services:
+  migrate:
+    environment:
+      GDO_ADMIN_DB_PASSWORD: ${GDO_ADMIN_DB_PASSWORD:?Set a separate admin database password}
+
+  admin:
+    build:
+      context: .
+      dockerfile: Dockerfile.admin
+    image: localhost/gdo-admin:local
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: observatory_admin
+      POSTGRES_PASSWORD: ${GDO_ADMIN_DB_PASSWORD:?Set a separate admin database password}
+      GDO_ADMIN_PASSWORD_HASH_FILE: /run/admin/password.hash
+    volumes:
+      - ${GDO_ADMIN_HASH_PATH:-./local-admin/password.hash}:/run/admin/password.hash:ro,Z
+    depends_on:
+      migrate:
+        condition: service_completed_successfully

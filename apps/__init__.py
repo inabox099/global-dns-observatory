@@ -1,0 +1,1 @@
+"""Independently invokable application entrypoints."""

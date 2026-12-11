@@ -1,0 +1,164 @@
+{
+  "id": null,
+  "uid": "gdo-sweep-overview",
+  "title": "Global DNS Observatory - example.<tld> Sweep",
+  "tags": ["dns-observatory", "sweep"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "refresh": "1m",
+  "templating": {
+    "list": [
+      {
+        "name": "sweep",
+        "label": "Sweep",
+        "type": "query",
+        "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+        "query": "SELECT to_char(s.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' ' || s.state AS __text, s.sweep_id::text AS __value FROM observatory.sweep s ORDER BY s.created_at DESC",
+        "refresh": 1,
+        "sort": 0,
+        "multi": false,
+        "includeAll": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "About this sweep",
+      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 0},
+      "options": {
+        "mode": "markdown",
+        "content": "Every `example.<tld>.` in the latest IANA TLD list is traced and looked up in RDAP. A requested sweep is **pending** until the scheduler has fetched and stored the list (retried with backoff, **failed** after the last attempt; see *Sweep status*). In the tables, a zone is **pending** until its task finishes, and **undetermined** means a trace finished without an authoritative answer. Attempts are charged against a shared daily budget, so a full sweep spans several days."
+      }
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Sweep status",
+      "description": "State, IANA list used and list-fetch progress of the selected sweep. Progress and zone panels stay empty until the scheduler has stored the list and registered the zones.",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 4, "w": 24, "x": 0, "y": 4},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT s.state, s.list_source, v.iana_version, v.entry_count AS tlds, s.refresh_attempts, s.next_refresh_at, s.last_error, s.created_at, s.ended_at FROM observatory.sweep s LEFT JOIN observatory.tld_list_version v ON v.version_id = s.list_version_id WHERE s.sweep_id = '${sweep}';",
+          "refId": "A"
+        }
+      ],
+      "options": {"showHeader": true}
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Progress by probe and state",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 8, "w": 8, "x": 0, "y": 8},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT probe_type, item_state, items FROM observatory.sweep_progress WHERE sweep_id = '${sweep}' ORDER BY probe_type, item_state;",
+          "refId": "A"
+        }
+      ],
+      "options": {"showHeader": true}
+    },
+    {
+      "id": 3,
+      "type": "piechart",
+      "title": "Trace outcomes",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 8, "w": 8, "x": 8, "y": 8},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT outcome, count(*) AS zones FROM observatory.sweep_zone WHERE sweep_id = '${sweep}' GROUP BY outcome ORDER BY outcome;",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "/^zones$/", "values": true},
+        "pieType": "donut",
+        "legend": {"displayMode": "table", "placement": "right", "values": ["value"]}
+      }
+    },
+    {
+      "id": 4,
+      "type": "piechart",
+      "title": "RDAP verdicts",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 8, "w": 8, "x": 16, "y": 8},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT coalesce(rdap_verdict, rdap_state) AS verdict, count(*) AS zones FROM observatory.sweep_zone WHERE sweep_id = '${sweep}' GROUP BY 1 ORDER BY 1;",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "reduceOptions": {"calcs": ["lastNotNull"], "fields": "/^zones$/", "values": true},
+        "pieType": "donut",
+        "legend": {"displayMode": "table", "placement": "right", "values": ["value"]}
+      }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Daily attempt budget (charged vs limit)",
+      "description": "Reserved attempts per UTC day across all probes, lowered to actual usage as results are reconciled.",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "time_series",
+          "rawSql": "SELECT day AS time, charged, daily_limit FROM observatory.attempt_budget_daily WHERE $__timeFilter(day) ORDER BY day;",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {"defaults": {"custom": {"drawStyle": "bars", "fillOpacity": 40}}, "overrides": []}
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Registrars of existing example.<tld> zones",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 16},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT coalesce(registrar_name, 'unknown') AS registrar, registrar_iana_id, count(*) AS zones FROM observatory.sweep_zone WHERE sweep_id = '${sweep}' AND rdap_verdict = 'found' GROUP BY 1, 2 ORDER BY zones DESC, registrar;",
+          "refId": "A"
+        }
+      ],
+      "options": {"showHeader": true}
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Zones that exist or were found in RDAP",
+      "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+      "gridPos": {"h": 12, "w": 24, "x": 0, "y": 24},
+      "targets": [
+        {
+          "datasource": {"type": "postgres", "uid": "observatory-postgres"},
+          "format": "table",
+          "rawSql": "SELECT zone, outcome, rdap_verdict, registrar_name, registrar_iana_id, nameserver_count, trace_reason, updated_at FROM observatory.sweep_zone WHERE sweep_id = '${sweep}' AND (outcome IN ('zone', 'not_a_zone_cut') OR rdap_verdict = 'found') ORDER BY ordinal;",
+          "refId": "A"
+        }
+      ],
+      "options": {"showHeader": true}
+    }
+  ]
+}

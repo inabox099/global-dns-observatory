@@ -1,0 +1,9 @@
+# Use INSTEAD of compose.admin-policy.yaml to let the console edit the policy (see docs/admin.md).
+# The policy directory must be writable by container UID 10001; workers keep reading it read-only.
+services:
+  admin:
+    environment:
+      GDO_POLICY_CONFIG: /policy/policy.yaml
+      GDO_ADMIN_POLICY_EDIT: "1"
+    volumes:
+      - ${GDO_POLICY_DIR:-./local-policy}:/policy

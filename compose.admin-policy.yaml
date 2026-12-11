@@ -1,0 +1,7 @@
+# Include with compose.policy.yaml AND compose.admin.yaml for policy-bound record checks.
+services:
+  admin:
+    environment:
+      GDO_POLICY_CONFIG: /policy/policy.yaml
+    volumes:
+      - ${GDO_POLICY_DIR:-./local-policy}:/policy:ro

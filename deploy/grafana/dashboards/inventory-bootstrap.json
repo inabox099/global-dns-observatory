@@ -1,0 +1,93 @@
+{
+  "id": null,
+  "uid": "gdo-inventory-bootstrap",
+  "title": "Global DNS Observatory - Inventory Bootstrap",
+  "tags": ["dns-observatory", "inventory"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "refresh": "",
+  "panels": [
+    {
+      "id": 1,
+      "type": "text",
+      "title": "Bootstrap status",
+      "description": "Current inventory state from PostgreSQL. Apply the initial migration before querying the tables.",
+      "gridPos": {
+        "h": 4,
+        "w": 24,
+        "x": 0,
+        "y": 0
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "This starter dashboard reads current inventory only. Historical probe results will be added after the ClickHouse ingestion path exists. Empty tables mean **no inventory data yet**, not complete coverage."
+      }
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Zones by tracking state",
+      "description": "Current zone tracking state; unsupported zones are retained, not deleted.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          },
+          "format": "table",
+          "rawSql": "SELECT tracking_state, count(*) AS zone_count FROM observatory.zone GROUP BY tracking_state ORDER BY tracking_state;",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Candidates by state",
+      "description": "Discovery candidates awaiting admission, review, verification, or follow-up.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          },
+          "format": "table",
+          "rawSql": "SELECT state, count(*) AS candidate_count FROM observatory.zone_candidate GROUP BY state ORDER BY state;",
+          "refId": "A"
+        }
+      ],
+      "options": {
+        "showHeader": true
+      }
+    }
+  ]
+}

@@ -1,0 +1,1 @@
+"""Result ingestion application."""

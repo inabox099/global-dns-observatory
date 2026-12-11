@@ -1,0 +1,7 @@
+version: 1
+source: local-development
+defaults:
+  discovery:
+    follow_references: false
+entries:
+  - zone: example.com.

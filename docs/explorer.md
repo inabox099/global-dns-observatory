@@ -1,0 +1,515 @@
+# Search zones and nameservers
+
+The explorer is separate from the administration console and Grafana. It is
+opt-in, needs no visitor account for searching, and listens on
+**http://127.0.0.1:8081/**. Optional explorer accounts add
+[managed zones](#accounts-and-managed-zones) for organizations.
+The [interactive API reference](http://127.0.0.1:8081/api/docs) is served by
+the same FastAPI process under `/api/`; the discovery worker is a separate
+process without an HTTP listener.
+
+## Start it
+
+Set `GDO_EXPLORER_DB_PASSWORD` and `GDO_EXPLORER_WORKER_PASSWORD` to different
+random secrets in the private `.env` used by the existing stack. These are
+database role passwords, not user accounts. Keep the existing Compose project
+name and volumes. From the project root:
+
+```sh
+docker compose -p gdo-mvp -f compose.yaml -f compose.explorer.yaml up -d --build
+```
+
+For Podman use `podman-compose` in place of `docker compose`. Rebuild the base
+app/migration image too when upgrading an existing deployment. Open the explorer,
+choose **Zone** or **Nameserver**, and enter a DNS name. Existing results appear
+immediately. A first submitted search requests discovery; **Rediscover** queues
+fresh measurements. Hints, ordinary reads and shared run links never send probes.
+Run `GET /api/v1/history?kind=zone&name=...` to find previous run IDs and pass
+`run_id` to the detail endpoint to inspect that observation rather than the latest.
+
+## Views
+
+A zone opens on these tabs:
+
+| Tab | Shows |
+|-----|-------|
+| Summary | Default tab. Zone health score and grade, test coverage, the failed and warning tests, per-category scores, key facts (delegation path, addresses, SOA serial, median response, DNSSEC algorithms, DS, denial of existence, registrar, expiry) and a nameserver table. Outcome and category entries open **Tests** with that filter applied. |
+| Delegation graph | Every zone cut recorded by the run, laid out from `.` down to the zone. Select a zone or nameserver for details and a link to its own view. |
+| Tests | Zonemaster-related cases with the health score, filters by outcome and category, coverage gaps, and expandable supporting evidence. Uses only the selected snapshot, including the conformance probes, name/PTR/ASN lookups and DNSSEC profile collected during discovery; opening the tab sends no queries. |
+| Nameservers | Summary metrics (servers, addresses, median, fastest and slowest response), zone-wide findings, and one card per nameserver with each address's direct SOA check. |
+| DNSSEC | A summary of the RRSIGs the validator received, with their attributes and validity windows, plus the validator's chain of trust grouped by zone, with the validator version, trust-anchor digest and a digest of each response it checked. |
+| RDAP | Registration collected with the selected zone discovery: registry, registrar, registered nameservers, DNSSEC metadata and HTTP status details. No separate lookup action. |
+| Evidence | The raw trace records and per-server attempts. |
+| History | Previous runs; select one to pin that observation. |
+
+A nameserver opens on **Addresses**, **Timings** (per-address samples with
+median, minimum and maximum), **Configuration** (findings plus decoded flags,
+RCODE, EDNS version and NSID), **Zones** (listings observed for this host) and
+the same **Delegation graph**, **DNSSEC**, **Evidence** and **History** tabs.
+
+"Latest snapshot" is the most recent run that targeted the entity itself. A
+newer run that only passed through it (for example a nameserver lookup that
+crossed its zone) appears in **History** but does not replace the latest view,
+because only targeted runs carry validation and direct server checks.
+
+### Delegation graph legend
+
+- Each box is a zone cut. The root carries the trust-anchor ring; the target
+  zone is highlighted. Boxes along the path to the target show **DS**,
+  **DNSKEY** and, for the target, **SOA** nodes coloured by the validator.
+  A dashed **no DS** node is a proven unsigned delegation.
+- Edges: blue is secure (`DS → DNSKEY ✓`), dark grey insecure (`no DS ·
+  unsigned`), red bogus (`chain broken ✗`), amber indeterminate, light grey
+  not validated. A dotted edge means the run recorded no referral for that cut.
+- Nameservers list **P** and/or **C** when the parent delegation or the zone's
+  own NS RRset lists them. In the target zone a dot shows the direct check:
+  green answered authoritatively, amber warning, red failed, grey not checked.
+
+### Nameserver findings
+
+Findings are derived from the stored observations only:
+
+- parent and child NS RRsets differ, or only one side was observed;
+- only one nameserver listed;
+- an in-bailiwick nameserver without parent glue;
+- no address, or no IPv4 or no IPv6 address, observed;
+- an address not sampled in this run: the worker skips address families it
+  cannot reach (for example IPv6 on an IPv4-only host), a zone run stops when
+  its query budget runs out, and a nameserver run samples at most three
+  addresses;
+- timeouts and errors, non-NOERROR RCODEs, and answers without the AA flag
+  (lame for the zone). AA is only expected when the host is listed for the
+  run's target zone;
+- a truncated UDP answer (the TCP retry is reported);
+- SOA serials that differ between addresses or servers.
+
+### Tests and zone health coverage
+
+The **Tests** tab maps retained observations to related
+[Zonemaster test cases](https://github.com/zonemaster/zonemaster/blob/master/docs/public/specifications/tests/README.md).
+It is not a Zonemaster execution or a promise of full test-suite conformance.
+Links open the original specifications; each row states the narrower scope
+actually assessed.
+
+- **BASIC01/02:** authoritative apex evidence and at least one observed working
+  SOA endpoint.
+- **DELEGATION01/04/06/07:** nameserver count in complete observed NS sets
+  (names only, not full per-family redundancy), authority at sampled addresses,
+  apex SOA presence, and parent NS names appearing in complete child sets.
+  Additional child NS names are allowed by the parent-subset test. The root
+  has no parent requirement.
+- **CONNECTIVITY01/02:** every probed address answers SOA and NS over UDP and
+  over TCP. An address the probe host itself cannot route to (for example IPv6
+  from a host without IPv6 connectivity) is recorded as `no_route`. It is left
+  out of the verdict of every direct-probe check and listed in a note; the check
+  is inconclusive only if no address was reachable. **CONNECTIVITY03/04:** origin AS and announced prefix per address
+  family (Team Cymru IP-to-ASN DNS service); a single AS or prefix for all
+  addresses of a family is a warning.
+- **CONSISTENCY01/02/03/04/06:** SOA serial, RNAME, timers and MNAME compared
+  across at least two distinct responding endpoints, and child NS owner/name/TTL
+  consistency where complete sets from multiple endpoints were retained.
+  **CONSISTENCY05:** parent glue equals the addresses the NS names resolve to.
+- **ADDRESS01–03:** nameserver addresses outside IANA special-purpose space,
+  a PTR record per address, and a PTR name that matches an NS name using it.
+- **DELEGATION02/03/05:** no address shared by different NS names, the parent
+  referral fits a 512-byte UDP answer without EDNS, and no NS name is a CNAME.
+- **NAMESERVER01–13, 15:** open recursion (RD=1 for a name under a
+  non-existent TLD), EDNS0 with and without OPT, anonymous AXFR, reply source
+  address, apex AAAA, NS name resolution, upward referral for `.`, mixed-case
+  QNAME answer and case preservation, EDNS version 1 (BADVERS), unknown EDNS
+  option and flag, OPT kept in truncated 512-byte DO answers, and
+  `version.bind` disclosure (warning; Zonemaster rates it informational).
+- **DNSSEC02/08/09:** matching target-zone DS/DNSKEY/SOA validator checks.
+  The root has no parent DS; its DNSKEY observation maps to the trust-anchor check.
+- **DNSSEC01/03/04/05/06/07/10–18:** DS digest and DNSKEY algorithms (RFC 8624),
+  NSEC3 iterations and salt (RFC 9276), signature lifetime (expired, <12 h
+  remaining, >180 days), RRSIG or TC in a 512-byte DO DNSKEY answer, DNSKEY and
+  DS publication, an NSEC/NSEC3 proof for a random non-existent name, DNSKEY/SOA/NS
+  signed by every DNSKEY algorithm, RSA key size, and CDS/CDNSKEY presence,
+  validity and signing by a key the current DS trusts. These checks are not
+  applicable to an unsigned zone.
+
+An **observed pass** is limited to its stated evidence. **Inconclusive** means
+the necessary observations or completeness scopes are missing, including old
+snapshots without those scopes. **Not tested** means the required test was not
+performed or is not applicable. Neither state is treated as failure or silently
+counted as a pass. The overview shows coverage counts, not a percentage health
+score or an unqualified "healthy" verdict.
+
+Missing direct samples, unreachable worker address families, a single SOA
+endpoint, partial discovery, and lookups that did not finish in time all
+remain visible as coverage gaps. Snapshots taken before the conformance probes
+and DNSSEC profile existed list those cases as not tested; rediscover the zone
+to evaluate them. Opening the tab never starts probes.
+Pinned historical observations are evaluated independently of the latest run.
+See [the probe fixture crosswalk](probes.md#zonemaster-aligned-fixture-cases)
+for the broader planned acceptance coverage.
+
+### Zone health score
+
+The Summary and Tests tabs show one score from 0 to 100, computed by the API
+(`apps/explorer_api/health.py`) from the test outcomes of the selected
+snapshot and returned as `health` in the zone detail. The worker stores the
+same result per run, which the managed-zones table and CSV export read:
+
+    score = round(100 × (pass + warning / 2) / (pass + warning + 3 × fail))
+
+Inconclusive and not-tested cases do not count; they lower the **coverage**
+figure (conclusive ÷ (conclusive + inconclusive)) shown next to the score.
+A failure weighs three times a pass, and a warning counts half. A bogus
+DNSSEC chain caps the score at 40 and grades the zone Unhealthy.
+
+| Grade | Rule |
+|-------|------|
+| Healthy | no failures and score ≥ 90 |
+| Minor issues | score ≥ 75 |
+| Degraded | score ≥ 50 |
+| Unhealthy | below 50 |
+| Not enough evidence | no conclusive test |
+
+Each category (Basic, Delegation, Connectivity, …) gets its own score with
+the same formula.
+
+The Tests tab filters by outcome (toggle buttons with counts; not-tested
+cases are hidden by default) and by category; **Show all** resets both.
+
+### NSID display
+
+NSID payloads are shown as decoded text when every byte is printable
+(e.g. `920m19`), otherwise as `0x<hex>`. The raw hex is always in the
+tooltip and in the Evidence data.
+
+### RDAP
+
+Every new **zone** discovery collects RDAP concurrently with the DNS trace and
+independent DNSSEC validator, using the IANA bootstrap to contact the registry
+directly. This is one discovery job and one quota admission, not an additional
+queued lookup. Nameserver-only discovery and root discovery do not query RDAP.
+The lookup uses the exact submitted name: a subdomain such as `www.example.com.`
+may not have its own registration, even when `example.com.` does; no registered
+parent is inferred.
+
+The tab is read-only, with no separate lookup button or polling. It displays
+only the RDAP observation from the selected discovery, with the same run ID
+and its own measurement timestamps. Pinning History also pins RDAP. Older
+snapshots and runs that merely passed through this zone may have no RDAP;
+rediscover the zone to collect it. Independent operator or standalone RDAP
+results are never substituted into a DNS snapshot.
+
+RDAP nameservers do not replace observed DNS delegation data. `secure_dns`
+contains the registry's `secureDNS` metadata: nullable `zone_signed`,
+`delegation_signed`, `max_sig_life`, and allowlisted `ds_data` (key tag,
+algorithm, digest type, digest) and `key_data` (flags, protocol, algorithm,
+public key). Missing booleans remain unknown, not false. These are registration
+assertions, **not cryptographic validation**; use DNSSEC for live validation.
+Malformed DNSSEC metadata is reported as a partial observation with reason
+`invalid_secure_dns`, retaining other parsed registry evidence.
+
+The DNS job's completeness remains based on DNS evidence; an RDAP error or
+partial result is explicitly shown without hiding successful DNS discovery.
+The RDAP verdict and
+completeness are separate: for example, `found` with `partial` can mean the
+registry responded but related registrar enrichment was unavailable.
+`not_found`, `rate_limited`, `unsupported_bootstrap`, `partial`, `error` and
+`not_run` are shown as such rather than presented as successful registrations.
+
+`GET /api/v1/zones?name=...&run_id=...` includes the minimized same-run `rdap`
+observation, or `null` when not collected. The standalone endpoints remain
+available for API clients and use the same queue and limits as DNS discovery:
+
+1. `GET /api/v1/rdap?name=example.com.` reads the latest exact-name observation
+   (zone discovery, standalone or operator) as `{"item": ...}`, or
+   `{"item": null}` if none is stored. It never queues
+   a lookup.
+2. `POST /api/v1/rdap/discoveries` with `{"name":"example.com."}` returns HTTP
+   `202`, a job with `id`, `name`, `state`, `submitted_at`, `observation` and
+   `failure`, and a `Location` header. The name is canonicalized; the root,
+   IP literals and excluded local/special namespaces are rejected.
+3. Poll `GET /api/v1/rdap/discoveries/{id}`. States are `queued`, `running`,
+   `complete`, `partial` or `failed`. Completed and partial jobs include the
+   minimized `observation`; a failed job has a `failure` object. An expired
+   job returns `410`. HTTP `429` and `Retry-After` on submission indicate
+   explorer admission limits; an RDAP server's own `429` instead appears
+   in the observation as the `rate_limited` verdict and HTTP evidence.
+
+The public result exposes registry and registrar handles, status, events,
+registered nameservers, DNSSEC registration metadata, registrar name/IANA ID, bootstrap provenance,
+and HTTP stage/status/Retry-After. It does not expose registrant contact data,
+raw RDAP JSON, response URLs, redirect targets or other HTTP headers. This
+projection also applies to previously stored operator RDAP observations.
+The [interactive API reference](http://127.0.0.1:8081/api/docs) describes
+the response fields.
+
+## Reading the results
+
+- The delegation graph follows recorded parent referrals from `.`. A parent NS
+  listing, a child listing, an address supplied as glue and an authoritative
+  address answer are distinct observations. Not every listed server was queried.
+- Nameserver discovery needs only the hostname. The authority that supplied its
+  address is not necessarily a zone served by that host. Served-zone listings
+  are observational, not a reverse directory of the DNS.
+- Direct timing is for the specified address, query, transport and measurement
+  location. A timeout is not a successful response with a long latency. Missing
+  measurements are not evidence a configuration feature is disabled. All
+  explorer measurements come from the single vantage point running the worker.
+- DNSSEC status is scoped to the validated question and time. `secure` is
+  cryptographic validation; `insecure` is an unsigned path; `bogus` means
+  validation failed; `indeterminate` means no conclusion. Historical traces
+  without validation remain **not validated**. Glue is not a validated RRset.
+  Only the zone a run targets is validated; nameserver runs are not.
+
+## DNSSEC validation
+
+Validation is independent of the delegation trace. The worker runs a
+libunbound validator (`apps/explorer_api/_validator.py`) in a separate,
+CPU- and memory-limited process with an 18-second deadline. It uses only the
+root trust anchor from Debian's `dns-root-data` (`/usr/share/dns/root.key`)
+and never falls back to system DNS. The explorer image installs
+`python3-unbound`, `python3-dnspython` and `dns-root-data` from the
+distribution for this reason; the validator runs under `/usr/bin/python3`,
+not the application's interpreter.
+
+For each zone from the root to the target it reports checks of these kinds:
+
+| Check | Meaning |
+|-------|---------|
+| `trust_anchor` | The root DNSKEY RRset validated against the packaged anchor. |
+| `ds_match` | An authenticated parent DS RRset matched a validated child DNSKEY RRset. `unknown` when the DS was authenticated but no DNSKEY validated. |
+| `dnskey_rrset` | The zone's DNSKEY RRset validated. |
+| `insecure_delegation` | The parent proved, with NSEC or NSEC3 (including opt-out), that no DS exists: an unsigned delegation. |
+| `authenticated_denial` | A validated denial of existence for the DS or the target SOA. |
+| `target_rrsig` | The target's apex SOA validated to the root. |
+
+An NXDOMAIN target, or an unsigned answer without NSEC or NSEC3 proof, is
+`indeterminate` rather than `insecure`.
+
+Each check's `validator_evidence.signatures` lists up to 16 RRSIGs parsed from
+the answer and authority sections of that check's own response, i.e. the
+validator's fresh queries in the same run. Nothing is re-queried when the tab
+is read. Each entry carries the `dig +dnssec +multiline` fields (owner, TTL,
+type covered, algorithm, labels, original TTL, inception, expiration, key tag,
+signer, base64 signature) plus `validity` (`valid`, `expired`,
+`not_yet_valid`), `lifetime_seconds` and `remaining_seconds`, all measured
+against the response's `observed_at`. The validity state describes only the
+time window; the check verdict reports whether the signature validated
+cryptographically. The DNSSEC tab de-duplicates these signatures into a
+**Signatures (RRSIG)** summary with a validity-window bar and a dig-style
+record for each. Snapshots taken before this field existed say the details
+were not recorded.
+
+## Accounts and managed zones
+
+Searching and discovery stay anonymous. Anyone can create a local explorer
+account (email and password, at least 12 characters) via **Sign in** in the
+header. Accounts are unrelated to admin-console users and Grafana.
+
+An account can create organizations and belong to several. The creator is the
+**owner**; owners invite people with a single-use link (valid 1–30 days, shown
+once), change roles, remove members, rename or delete the organization. Every
+member can manage the organization's zones, nameserver groups and imports, and
+any member can leave. An organization always keeps at least one owner. The same
+zone can be managed by several organizations; observations stay shared and
+public.
+
+**Managed zones** (header link, or **Add to …** on a zone view) opens tabs:
+
+| Tab | Shows |
+|-----|-------|
+| Zones | One row per zone: health score and grade, failed/warning counts, DNSSEC status, nameserver count, SOA serial(s), median response, registrar, registration expiry, last discovery, nameserver group with its conformance score and drift, tags and notes. Columns sort; a filter matches zone, tag, note, registrar or group; health level and "NS drift only" narrow the list. **Export CSV** downloads the whole list. Rows can be edited, rediscovered or removed. **Bulk discovery** rediscovers all zones of the organization, the zones with one tag, the zones assigned to one nameserver group, or the rows the current filter shows (see below). |
+| Nameserver groups | Expected delegations, see below. |
+| Import CSV | Upload or paste a CSV, review the preview, then apply. |
+| Members | Members, roles, invitation links, password change and (owners) deletion. |
+
+Managed zones are rediscovered automatically when their latest run is older
+than `GDO_EXPLORER_MANAGED_INTERVAL` hours (default 24). Newly added zones
+are queued at once. Scheduled jobs run at a lower priority than interactive
+discoveries, never count towards the 32-job public cap or a client's quota,
+and are limited to a backlog of 64. A zone whose discovery failed in the last
+hour is retried later. Joining an interactive request to a queued scheduled
+job promotes it.
+
+### CSV format
+
+Import and export use UTF-8 CSV with a header row. Import columns:
+
+| Column | Required | Meaning |
+|--------|----------|---------|
+| `zone` | yes | Public zone name; trailing dot optional; IDNs are converted. |
+| `tags` | no | Tags separated by `;` (at most 20, 50 characters each). |
+| `notes` | no | Free text, at most 2000 characters. |
+| `nameserver_group` | no | Name of an existing nameserver group in the organization. |
+
+Header names are case-insensitive. Unknown columns are ignored, so an export
+can be edited and imported again. A zone not yet managed is created; an
+existing one is updated, and blank cells keep its current value. Invalid names,
+the root zone, duplicates and unknown groups are reported per line and skipped.
+The preview stays available for one hour; applying it twice has no further
+effect. Files are limited by `GDO_EXPLORER_IMPORT_MAX_BYTES` (default 2 MiB),
+and an organization by `GDO_EXPLORER_ORG_ZONE_LIMIT` zones (default 1000).
+
+The export adds `health_score`, `health_grade`, `failed`, `warnings`,
+`inconclusive`, `dnssec`, `nameservers`, `soa_serial`, `median_ms`,
+`registrar`, `registration_expires`, `last_discovery`, `nameserver_group`,
+`ns_conformance` and `ns_drift`. Cells beginning with `=`, `+`, `-`, `@`, tab
+or carriage return are prefixed with `'` so spreadsheets do not run them as
+formulas.
+
+### Nameserver groups and conformance
+
+A nameserver group is the delegation a set of zones should have: one or more
+nameserver hostnames, optionally with the addresses each must resolve to,
+whether a DS record is expected at the parent, and the expected SOA MNAME and
+RNAME. Assign a group to zones in the table, on import, or when adding them.
+
+To create a group from an existing delegation, enter a zone under **Discover
+from zone** in the group editor. The editor is filled from the zone's latest
+discovery: the apex NS hosts with their observed addresses, DS presence and the
+SOA MNAME/RNAME. If the zone has never been discovered, a discovery from the
+root is started first; **Rediscover** always starts a new one. These discoveries
+count toward the public discovery limit. Review the filled fields, then save. The
+same data is available from
+`GET /api/v1/orgs/{org_id}/ns-groups/discover?zone=example.com`, which returns
+404 if the zone has no observation yet.
+
+The latest discovery of each assigned zone is compared with its group:
+
+| Component | Weight | Score |
+|-----------|--------|-------|
+| Nameservers | 50 % | Apex NS set vs. group hostnames: matched ÷ (expected ∪ observed). Missing and unexpected names count alike. |
+| Addresses | 20 % | Only for group hosts that list addresses: matched ÷ (expected ∪ observed) over those hosts. |
+| DS | 15 % | Only if set: DS present at the parent as expected. |
+| SOA | 15 % | Only if set: share of MNAME/RNAME that match. |
+
+Components the group does not define are left out and the remaining weights
+re-scaled. `conformance = round(100 × Σ weight × score ÷ Σ weight)`; 100 is a
+**match**, anything less is **drift**, and the drift reason lists missing and
+unexpected names and addresses, DS and SOA mismatches. A zone without an
+observed apex NS set is **unknown**.
+
+### Bulk discovery
+
+`POST /api/v1/orgs/{org_id}/discoveries` queues a rediscovery for a selection of
+the organization's zones. The body is one of:
+
+```json
+{"scope": "org"}
+{"scope": "tag", "tag": "prod"}
+{"scope": "group", "ns_group_id": "…"}
+{"scope": "zones", "zones": ["example.com", "example.net"]}
+```
+
+Tags match case-insensitively. Zones that the organization does not manage are
+ignored. Jobs go to the background queue (priority −1, requester
+`managed-bulk`), so they run after interactive discoveries and do not count
+toward the public discovery limit. Zones already queued or running are reported
+as `pending`, and zones discovered within the last
+`GDO_EXPLORER_BULK_RECENT_MINUTES` minutes (default 10) are reported as
+`recent`; neither is queued again. The response (202) gives `matched`,
+`queued`, `pending`, `recent` and `queued_zones`. An empty selection returns
+404. The table shows how many zones are being discovered and refreshes until
+they finish. While bulk jobs are queued, the 24-hour scheduler adds nothing new,
+because both share the background backlog limit.
+
+### Account administration
+
+Sessions are HttpOnly, `SameSite=Strict` cookies limited to `/api/` and valid
+for 14 days; only a SHA-256 of the session token is stored. They are marked
+`Secure` when requests arrive over HTTPS, or always/never with
+`GDO_EXPLORER_COOKIE_SECURE=true|false` (set `true` behind a TLS-terminating
+proxy). State-changing account requests require the `X-GDO-CSRF: 1` header and
+a same-origin `Origin`. Login is limited per client (10 per minute) and per
+account (20 per 15 minutes); registration to 5 accounts per client per hour.
+An account can own at most `GDO_EXPLORER_ORG_LIMIT` organizations (default 20).
+
+There is no email delivery. Reset a forgotten password on the host; the
+command prompts for the new password (at least 12 characters) and signs the
+user out everywhere:
+
+```sh
+docker compose -p gdo-mvp -f compose.yaml -f compose.explorer.yaml exec -it explorer \
+  python -m apps.explorer_api.accounts reset-password user@example.org
+```
+
+Upgrading applies migrations `0019_explorer_accounts.sql` and `0020_explorer_bulk_discovery.sql`; rerun explorer provisioning afterwards so the API role may call `enqueue_managed`. The worker scores
+new runs as they finish and backfills older stored runs in the background; to
+do it immediately run
+`python -m apps.explorer_api.worker --backfill` in the `explorer-worker`
+container.
+
+## Operational boundaries
+
+Reads use PostgreSQL projections over published explorer results and accepted
+operator DNS traces (including their retained direct measurements). No access
+to raw wire captures, policy results or admin routes is granted. New explorer
+runs use a separate durable PostgreSQL queue and do not create inventory,
+recurring probes, sweeps, transfers or rate experiments. The HTTP role may
+submit a bounded job but cannot modify published observations or choose a
+destination port, probe type or arbitrary IP.
+
+The worker runs up to `EXPLORER_WORKER_SLOTS` (default 8) discoveries at once
+and is woken by a PostgreSQL `NOTIFY` when a job is queued, with a 5-second
+fallback poll. Only the process holding the queue lock runs jobs; a standby
+replica takes over when it exits. Equivalent in-flight requests join the same
+job.
+
+Discovery favours speed over politeness: queries are never paced. Each run
+shares one multithreaded presolv engine, sends independent probes (root SOA,
+delegation hops, glueless nameserver lookups, server checks, the child SOA and
+per-address samples) in parallel, and runs DNSSEC validation alongside the
+trace. Each run may send at most 256 queries within 30 seconds.
+
+DNS responses are never cached or reused, not even within a run. Every
+lookup walks live from the root: each delegation walk, each glueless
+nameserver lookup and each address family (A and AAAA) queries the root and
+every authority below it itself, even when a concurrent probe has just asked
+the same question. A large multi-provider zone therefore costs roughly
+100 queries. Identical evidence re-observed by such repeated live queries is
+listed once in the result, and only distinct records count towards the
+512-record limit. The DNSSEC validator is a fresh libunbound process per
+run; whatever it holds in memory while chasing the DS/DNSKEY chain is
+discarded when that single validation exits.
+
+After the trace of a zone, discovery runs the Tests probes in parallel with
+validation and RDAP:
+
+- **Conformance queries** go directly to every public address of the zone's
+  nameservers (at most 32), one fresh query per test with one UDP retry and a
+  2-second timeout: SOA/NS over UDP and TCP, SOA without EDNS, apex AAAA, EDNS
+  version 1, an unknown EDNS option and flag, a DNSKEY query with DO and a
+  512-byte buffer, `version.bind` (CH TXT), a recursive query for a name under
+  a non-existent TLD, `.` NS, a mixed-case SOA and an AXFR request. Only the
+  first AXFR message is read, to tell whether a transfer is offered; no zone
+  data is kept. Up to 8 parent servers get a referral query without EDNS.
+  Only header fields, EDNS metadata, RRset owner/type/count and a sanitized
+  80-character `version.bind` banner are stored.
+- **Lookups** run in a separate libunbound process with an 11-second budget:
+  A/AAAA (and CNAME) for each NS name, PTR for each address, and the origin AS
+  and prefix from the public Team Cymru IP-to-ASN DNS service. Unanswered
+  queries are cancelled and reported as missing, not failed.
+- **DNSSEC profile:** the validator process also fetches DNSKEY, DS, CDS,
+  CDNSKEY, NSEC3PARAM, SOA and NS for the zone and a random non-existent name,
+  and reports key algorithms, sizes and tags, DS/CDS matches, signers per RRset
+  and the denial proof.
+
+A failure in these probes only drops Tests evidence; the trace,
+validation and RDAP are kept.
+
+Admission allows six new jobs per client in a rolling minute, shared across
+zone, nameserver and RDAP discoveries, with at most 32 queued or running jobs
+overall. There is no separate per-name cooldown or hourly job limit. Once a
+job finishes, the same name can be rediscovered immediately if the client has
+quota available; equivalent in-flight requests join the existing job without
+using another admission. `429` includes `Retry-After`. Client identity uses
+the connection peer, not arbitrary forwarded headers; behind a reverse proxy,
+its clients will share a quota by default. Terminate TLS at a trusted proxy
+and apply request/body and connection limits before exposing this anonymous
+service beyond localhost.
+
+New explorer DNS and RDAP observations are retained for 30 days, then return
+`410 Gone` by job/run ID until their 60-day job tombstone is removed. Operator
+observations follow the main stack's retention. A failed worker job does not
+overwrite the previous result. Outbound UDP/TCP 53 from the discovery
+infrastructure is necessary for live DNS observations; a blocked or incomplete
+path cannot be shown as secure. RDAP discovery additionally requires public
+HTTPS access to IANA and the selected registry and, when provided, its related
+registrar. Only HTTPS port 443 and validated public destinations are allowed.

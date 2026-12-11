@@ -1,0 +1,759 @@
+{
+  "uid": "gdo-nameservers",
+  "title": "DNS Observatory - Nameservers",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "30s",
+  "time": {
+    "from": "now-30d",
+    "to": "now"
+  },
+  "tags": [
+    "gdo"
+  ],
+  "links": [
+    {
+      "title": "NS and Glue",
+      "type": "link",
+      "url": "/d/gdo-ns-glue?var-target=${target}",
+      "icon": "dashboard"
+    }
+  ],
+  "templating": {
+    "list": [
+      {
+        "name": "target",
+        "label": "Target zone",
+        "type": "textbox",
+        "query": "example.com.",
+        "current": {
+          "text": "example.com.",
+          "value": "example.com."
+        }
+      },
+      {
+        "name": "nameserver",
+        "label": "Nameserver contains",
+        "type": "textbox",
+        "query": "",
+        "current": {
+          "text": "",
+          "value": ""
+        }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Nameserver inventory",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 4
+      },
+      "description": "Counts over every nameserver FQDN observed in any trace, not only the selected target.",
+      "options": {
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name",
+        "orientation": "auto"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "text"
+          }
+        },
+        "overrides": []
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          },
+          "rawSql": "SELECT count(*) AS nameservers, count(*) FILTER (WHERE address_count > 0) AS with_addresses, count(*) FILTER (WHERE address_count = 0) AS without_addresses, coalesce(sum(address_count), 0) AS addresses, coalesce(sum(anycast_addresses), 0) AS anycast_suspected_addresses FROM observatory.nameserver_overview"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "table",
+      "title": "Delegation nameservers for $target (every crossed delegation)",
+      "description": "One row per delegation and nameserver seen while tracing the target, including dependency zones such as the nameservers' own domains. address_status is per delegation: glue means that zone's referral carried it.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 24,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "address_status"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "glue": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "resolved": {
+                        "color": "green",
+                        "index": 1
+                      },
+                      "glue+resolved": {
+                        "color": "green",
+                        "index": 2
+                      },
+                      "not_attempted": {
+                        "color": "orange",
+                        "index": 3
+                      },
+                      "lookup_failed": {
+                        "color": "red",
+                        "index": 4
+                      },
+                      "no_address": {
+                        "color": "red",
+                        "index": 5
+                      },
+                      "missing_glue_in_bailiwick": {
+                        "color": "red",
+                        "index": 6
+                      },
+                      "glue_other_zone": {
+                        "color": "green",
+                        "index": 7
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "bailiwick"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "in": {
+                        "color": "text",
+                        "index": 0
+                      },
+                      "sibling": {
+                        "color": "text",
+                        "index": 1
+                      },
+                      "out": {
+                        "color": "text",
+                        "index": 2
+                      },
+                      "unknown": {
+                        "color": "orange",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT zone, nameserver, bailiwick, address_status, address_outcome, addresses, comparison, directly_observed, latest_ns_observation FROM observatory.nameserver_review WHERE target=${target:sqlstring} AND strpos(nameserver, ${nameserver:sqlstring}) > 0 ORDER BY zone=${target:sqlstring} DESC, zone, nameserver",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          }
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "table",
+      "title": "Nameservers (one row per FQDN)",
+      "description": "A nameserver FQDN can have several IPv4 and IPv6 addresses. address_outcome is the latest conclusive lookup result; skipped lookups never replace it.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 24,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "address_outcome"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "resolved": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "nxdomain": {
+                        "color": "red",
+                        "index": 1
+                      },
+                      "nodata": {
+                        "color": "red",
+                        "index": 2
+                      },
+                      "alias": {
+                        "color": "red",
+                        "index": 3
+                      }
+                    }
+                  },
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "^skipped:.*",
+                      "result": {
+                        "color": "orange",
+                        "index": 1
+                      }
+                    }
+                  },
+                  {
+                    "type": "regex",
+                    "options": {
+                      "pattern": "^failed:.*",
+                      "result": {
+                        "color": "red",
+                        "index": 2
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT nameserver, zone_count, zones, address_count, ipv4_count, ipv6_count, address_sources, address_outcome, anycast_addresses, nsid_instances, checks_ok, checks_total, first_seen_at, last_seen_at FROM observatory.nameserver_overview WHERE strpos(nameserver, ${nameserver:sqlstring}) > 0 ORDER BY nameserver",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          }
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "table",
+      "title": "Nameserver addresses (one row per FQDN and IP)",
+      "description": "sources: glue (from glue_from parent referrals) and/or resolved (authoritative answer from answered_by). anycast is never proven from one site: several NSIDs from one site only make it 'suspected'.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 23,
+        "w": 24,
+        "h": 10
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "anycast_status"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "unknown": {
+                        "color": "text",
+                        "index": 0
+                      },
+                      "suspected": {
+                        "color": "blue",
+                        "index": 1
+                      },
+                      "confirmed": {
+                        "color": "purple",
+                        "index": 2
+                      },
+                      "unicast": {
+                        "color": "green",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "last_check"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "ok": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "not_authoritative": {
+                        "color": "red",
+                        "index": 1
+                      },
+                      "rcode_error": {
+                        "color": "red",
+                        "index": 2
+                      },
+                      "no_soa": {
+                        "color": "red",
+                        "index": 3
+                      },
+                      "truncated": {
+                        "color": "orange",
+                        "index": 4
+                      },
+                      "timeout": {
+                        "color": "red",
+                        "index": 5
+                      },
+                      "error": {
+                        "color": "red",
+                        "index": 6
+                      },
+                      "not_run": {
+                        "color": "orange",
+                        "index": 7
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT nameserver, address, ip_version, sources, glue_from, answered_by, max_ttl, anycast_status, anycast_basis, nsid_count, nsid_instances, last_check, last_check_at, first_seen, last_seen FROM observatory.nameserver_address WHERE strpos(nameserver, ${nameserver:sqlstring}) > 0 ORDER BY nameserver, ip_version, address",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          }
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "table",
+      "title": "Per-address SOA check of $target",
+      "description": "One SOA query to every known address of the target's nameservers. Addresses of an IP family the site cannot reach are not queried and do not appear here. serials_behind is the distance to the highest serial seen from the same site (plain subtraction; serial wrap-around is not handled).",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 33,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "outcome"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "ok": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "not_authoritative": {
+                        "color": "red",
+                        "index": 1
+                      },
+                      "rcode_error": {
+                        "color": "red",
+                        "index": 2
+                      },
+                      "no_soa": {
+                        "color": "red",
+                        "index": 3
+                      },
+                      "truncated": {
+                        "color": "orange",
+                        "index": 4
+                      },
+                      "timeout": {
+                        "color": "red",
+                        "index": 5
+                      },
+                      "error": {
+                        "color": "red",
+                        "index": 6
+                      },
+                      "not_run": {
+                        "color": "orange",
+                        "index": 7
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "serial_status"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "consistent": {
+                        "color": "green",
+                        "index": 0
+                      },
+                      "differs": {
+                        "color": "red",
+                        "index": 1
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "serials_behind"
+            },
+            "properties": [
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "thresholds",
+                "value": {
+                  "mode": "absolute",
+                  "steps": [
+                    {
+                      "color": "green",
+                      "value": null
+                    },
+                    {
+                      "color": "red",
+                      "value": 1
+                    }
+                  ]
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT address, ip_version, nameservers, outcome, rcode, authoritative, soa_serial, serial_status, serials_behind, nsid, duration_ms, transport, observed_at, site, run_id FROM (SELECT *, max(soa_serial) OVER (PARTITION BY site) - soa_serial AS serials_behind FROM observatory.zone_server_status WHERE zone=${target:sqlstring}) s WHERE strpos(coalesce(nameservers, ''), ${nameserver:sqlstring}) > 0 ORDER BY serials_behind DESC NULLS FIRST, nameservers, ip_version, address",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          }
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "table",
+      "title": "Server instances seen via EDNS NSID",
+      "description": "Every query requests NSID. Many operators (for example Akamai) return none, so an address without rows is not evidence of unicast.",
+      "datasource": {
+        "type": "postgres",
+        "uid": "observatory-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 41,
+        "w": 24,
+        "h": 8
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "anycast_status"
+            },
+            "properties": [
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "text"
+                }
+              },
+              {
+                "id": "custom.cellOptions",
+                "value": {
+                  "type": "color-text"
+                }
+              },
+              {
+                "id": "mappings",
+                "value": [
+                  {
+                    "type": "value",
+                    "options": {
+                      "unknown": {
+                        "color": "text",
+                        "index": 0
+                      },
+                      "suspected": {
+                        "color": "blue",
+                        "index": 1
+                      },
+                      "confirmed": {
+                        "color": "purple",
+                        "index": 2
+                      },
+                      "unicast": {
+                        "color": "green",
+                        "index": 3
+                      }
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true,
+        "cellHeight": "sm"
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawSql": "SELECT * FROM (SELECT host(s.address) AS address, (SELECT string_agg(DISTINCT hn.canonical_name, ', ') FROM observatory.ns_host_address_evidence a JOIN observatory.nameserver_host h USING(ns_host_id) JOIN observatory.dns_name hn ON hn.name_id=h.name_id WHERE a.server_id=o.server_id) AS nameservers, coalesce(o.nsid_text, o.nsid_hex) AS nsid, ps.name AS site, o.observations, o.first_seen_at, o.last_seen_at, s.anycast_status FROM observatory.server_instance_observation o JOIN observatory.dns_server s USING(server_id) JOIN observatory.probe_site ps USING(site_id)) i WHERE strpos(coalesce(nameservers, ''), ${nameserver:sqlstring}) > 0 ORDER BY nameservers NULLS LAST, address, nsid",
+          "datasource": {
+            "type": "postgres",
+            "uid": "observatory-postgres"
+          }
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "text",
+      "title": "Reading the nameserver view",
+      "gridPos": {
+        "x": 0,
+        "y": 49,
+        "w": 24,
+        "h": 7
+      },
+      "options": {
+        "mode": "markdown",
+        "content": "**Address sources.** *Glue* is what a parent referral carried; *resolved* is an authoritative A/AAAA answer obtained by tracing the nameserver name itself (out-of-bailiwick hosts never have glue).\n\n**address_status.** `glue` counts only glue carried by this delegation's own referral; `glue_other_zone` means the address is known only from another delegation's referral. `missing_glue_in_bailiwick` is a delegation defect (the parent lists an in-zone host without glue); `no_address` means an authoritative NXDOMAIN/NODATA; `lookup_failed` means the lookup did not finish; `not_attempted` means the host was beyond the completion depth or budget.\n\n**Bailiwick.** *in*: inside the delegated zone (glue required); *sibling*: inside the parent zone (glue optional); *out*: elsewhere.\n\n**Anycast.** One vantage point cannot prove anycast. Several NSIDs behind one address from one site make it *suspected* (a load-balanced cluster looks the same); *confirmed* needs differing NSIDs across sites. *unicast* is operator-set only."
+      }
+    }
+  ]
+}
