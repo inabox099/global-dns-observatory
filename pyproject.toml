@@ -9,7 +9,7 @@ description = "Provenance-aware inventory of public DNS zones and nameservers"
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
-  "presolv==0.2.1",
+  "presolv==0.2.2",
   "dnspython>=2.9,<3",
   "pydantic>=2.14,<3",
   "psycopg[binary]>=3.3,<4",
