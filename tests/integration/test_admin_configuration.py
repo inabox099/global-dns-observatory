@@ -84,8 +84,13 @@ class AdminConfigurationTests(unittest.TestCase):
         self.assertEqual(sources, ["admin", "manual-second"])
         with self.assertRaises(ValueError):
             admin.edit_entry(self.admin_dsn, "iana-tld-sweep", None, CH, InventoryEntry(zone=CH))
-        with self.assertRaises(ValueError):
-            admin.set_schedule(self.admin_dsn, CH, "zone_transfer", detail["revision"], "interval", 30, None)
+        revision = admin.zone_detail(self.admin_dsn, CH)["revision"]
+        with self.assertRaisesRegex(ValueError, "Unsupported recurring probe"):
+            admin.set_schedule(self.admin_dsn, CH, "ns_rate_limit", revision, "interval", 30,
+                               {"endpoint": "1.1.1.1", "parameters": {}})
+        with self.assertRaisesRegex(ValueError, "not a published nameserver address"):
+            admin.set_schedule(self.admin_dsn, CH, "zone_transfer", revision, "interval", 30,
+                               {"endpoint": "1.1.1.1", "parameters": {}})
         with self.assertRaises(ValueError):
             admin.set_schedule(self.admin_dsn, CH, "mx_lookup", detail["revision"], "interval", 30,
                                {"endpoint": "1.1.1.1", "parameters": {}})
@@ -186,16 +191,11 @@ class AdminConfigurationTests(unittest.TestCase):
 
     def test_initial_checks_are_policy_scoped_and_deduplicated(self):
         admin.edit_entry(self.admin_dsn, "admin", None, CH, InventoryEntry(zone=CH))
-        detail = admin.zone_detail(self.admin_dsn, CH)
+        # A legacy protocol grant is tolerated but never turns AXFR into an initial, policy-scoped check.
         policy_text = f"""
 authorized:
   - {{zone: {CH}, endpoint: 1.1.1.1, probe_type: zone_transfer}}
-  - {{zone: {CH}, endpoint: 1.0.0.1, probe_type: resolver_behavior}}
   - {{zone: {CH}, endpoint: 1.1.1.1, probe_type: ns_rate_limit}}
-recursion_fixture:
-  zone: fixture.test.
-  answer_ip: 192.0.2.1
-  observation_dir: observations
 rate_limit:
   classes:
     apex_soa: {{qname: {CH}, qtype: SOA, expected_rcode: 0, rates: [4, 12, 20]}}
@@ -206,42 +206,82 @@ rate_limit:
             path = Path(directory) / "policy.yaml"
             path.write_text(policy_text)
             with mock.patch.dict(os.environ, {"GDO_POLICY_CONFIG": str(path)}):
-                initial = {probe["probe_type"]: probe for probe in admin.zone_detail(self.admin_dsn, CH)["initial_probes"]}
-                self.assertEqual(initial["zone_transfer"]["choices"], [{"endpoint": "1.1.1.1", "parameters": {}}])
-                self.assertIsNone(initial["zone_transfer"]["blocked"])
+                detail = admin.zone_detail(self.admin_dsn, CH)
+                initial = {probe["probe_type"]: probe for probe in detail["initial_probes"]}
+                self.assertEqual(set(initial), {"ns_rate_limit"})
+                self.assertEqual(initial["ns_rate_limit"]["choices"], [{"endpoint": "1.1.1.1", "parameters": {}}])
+                self.assertIsNone(initial["ns_rate_limit"]["blocked"])
                 self.assertGreater(initial["ns_rate_limit"]["rate_limit"]["max_sends"], 0)
                 self.assertLessEqual(initial["ns_rate_limit"]["rate_limit"]["max_seconds"], 300)
+                protocol = {s["probe_type"]: (s["choices"], s["blocked"]) for s in detail["schedules"]
+                            if s["probe_type"] in ("zone_transfer", "resolver_behavior")}
+                self.assertEqual(protocol, {"zone_transfer": ([], admin.NO_PUBLISHED),
+                                            "resolver_behavior": ([], admin.NO_PUBLISHED)})
 
-                transfer = PolicyScope(probe_type="zone_transfer", endpoint="1.1.1.1")
-                task_id = admin.submit_initial_probe(
-                    self.admin_dsn, CH, detail["revision"], "zone_transfer", transfer,
-                )
+                rate = PolicyScope(probe_type="ns_rate_limit", endpoint="1.1.1.1")
+                task_id = admin.submit_initial_probe(self.admin_dsn, CH, detail["revision"], "ns_rate_limit", rate)
                 self.assertEqual(task_id, admin.submit_initial_probe(
-                    self.admin_dsn, CH, detail["revision"], "zone_transfer", transfer,
-                ))
+                    self.admin_dsn, CH, detail["revision"], "ns_rate_limit", rate))
                 with self.assertRaises(PolicyDenied):
-                    admin.submit_initial_probe(
-                        self.admin_dsn, CH, detail["revision"], "zone_transfer",
-                        PolicyScope(probe_type="zone_transfer", endpoint="1.0.0.1"),
-                    )
+                    admin.submit_initial_probe(self.admin_dsn, CH, detail["revision"], "ns_rate_limit",
+                                               PolicyScope(probe_type="ns_rate_limit", endpoint="1.0.0.1"))
                 with self.assertRaises(admin.Conflict):
+                    admin.submit_initial_probe(self.admin_dsn, CH, detail["revision"] - 1, "ns_rate_limit", rate)
+                with self.assertRaisesRegex(ValueError, "Unsupported initial-discovery probe"):
                     admin.submit_initial_probe(
-                        self.admin_dsn, CH, detail["revision"] - 1, "resolver_behavior",
-                        PolicyScope(probe_type="resolver_behavior", endpoint="1.0.0.1"),
-                    )
-                admin.submit_initial_probe(
-                    self.admin_dsn, CH, detail["revision"], "resolver_behavior",
-                    PolicyScope(probe_type="resolver_behavior", endpoint="1.0.0.1"),
-                )
-                admin.submit_initial_probe(
-                    self.admin_dsn, CH, detail["revision"], "ns_rate_limit",
-                    PolicyScope(probe_type="ns_rate_limit", endpoint="1.1.1.1"),
-                )
+                        self.admin_dsn, CH, detail["revision"], "zone_transfer",  # pyright: ignore[reportArgumentType]
+                        PolicyScope(probe_type="zone_transfer", endpoint="1.1.1.1"))
 
         with db.connect(self.dsn) as c:
-            self.assertEqual(c.execute(
-                "SELECT count(*) AS n FROM observatory.probe_task WHERE target=%s AND recurring=false", (CH,)
-            ).fetchone()["n"], 3)
+            rows = c.execute("SELECT task_id,probe_type FROM observatory.probe_task WHERE target=%s AND recurring=false",
+                             (CH,)).fetchall()
+        self.assertEqual(rows, [{"task_id": task_id, "probe_type": "ns_rate_limit"}])
+
+    def test_protocol_checks_cover_published_nameservers_without_policy(self):
+        admin.edit_entry(self.admin_dsn, "admin", None, CH, InventoryEntry(zone=CH))
+        published = [{"endpoint": "9.9.9.1", "hosts": [f"ns1.{CH}"]}, {"endpoint": "2620:fe::fe", "hosts": [f"ns2.{CH}"]}]
+        with mock.patch.dict(os.environ, {"GDO_POLICY_CONFIG": ""}), \
+             mock.patch.object(admin, "published_endpoints", return_value=published) as known:
+            detail = admin.zone_detail(self.admin_dsn, CH)
+            transfer = next(s for s in detail["schedules"] if s["probe_type"] == "zone_transfer")
+            self.assertEqual((transfer["choices"], transfer["blocked"]), ([
+                {"endpoint": "9.9.9.1", "parameters": {}, "hosts": [f"ns1.{CH}"]},
+                {"endpoint": "2620:fe::fe", "parameters": {}, "hosts": [f"ns2.{CH}"]}], None))
+
+            first = admin.run_now(self.admin_dsn, CH, "zone_transfer", None)
+            self.assertEqual((first["queued"], first["active"], first["already_active"]), (2, 0, False))
+            again = admin.run_now(self.admin_dsn, CH, "zone_transfer", None)
+            self.assertEqual((again["queued"], again["active"], again["already_active"], again["task_ids"]),
+                             (0, 2, True, first["task_ids"]))
+            single = admin.run_now(self.admin_dsn, CH, "resolver_behavior", {"endpoint": "2620:fe::fe"})
+            self.assertEqual((single["queued"], len(single["task_ids"])), (1, 1))
+            with self.assertRaisesRegex(ValueError, "not a published nameserver address"):
+                admin.run_now(self.admin_dsn, CH, "resolver_behavior", {"endpoint": "1.1.1.1"})
+
+            revision = detail["revision"]
+            admin.set_schedule(self.admin_dsn, CH, "resolver_behavior", revision, "interval", 30,
+                               {"endpoint": "9.9.9.1", "parameters": {}})
+            with self.assertRaisesRegex(ValueError, "not a published nameserver address"):
+                admin.set_schedule(self.admin_dsn, CH, "zone_transfer", revision + 1, "interval", 30,
+                                   {"endpoint": "1.1.1.1", "parameters": {}})
+            admin.set_schedule(self.admin_dsn, CH, "zone_transfer", revision + 1, "interval", 30, None)
+
+            known.return_value = published[1:]
+            schedules = {s["probe_type"]: s for s in admin.zone_detail(self.admin_dsn, CH)["schedules"]}
+            self.assertIn("no longer published", schedules["resolver_behavior"]["blocked"])
+            self.assertIsNone(schedules["zone_transfer"]["blocked"])
+            known.return_value = []
+            schedules = {s["probe_type"]: s for s in admin.zone_detail(self.admin_dsn, CH)["schedules"]}
+            self.assertEqual(schedules["zone_transfer"]["blocked"], admin.NO_PUBLISHED)
+            with self.assertRaisesRegex(ValueError, "Run dns_trace first"):
+                admin.run_now(self.admin_dsn, CH, "zone_transfer", None)
+
+        with db.connect(self.dsn) as c:
+            rows = c.execute("SELECT probe_type,endpoint,recurring FROM observatory.probe_task WHERE target=%s "
+                             "ORDER BY probe_type,endpoint", (CH,)).fetchall()
+        self.assertEqual([(r["probe_type"], r["endpoint"], r["recurring"]) for r in rows], [
+            ("resolver_behavior", "2620:fe::fe", False),
+            ("zone_transfer", "2620:fe::fe", False), ("zone_transfer", "9.9.9.1", False)])
 
     def test_policy_status_and_removal_impact(self):
         zone, scope = CH, {"endpoint": "1.1.1.1", "parameters": {}}

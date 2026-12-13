@@ -83,23 +83,34 @@ variant; optionally add `--trace-allowance 64` and `--window 4` (the defaults).
 - The IANA RDAP bootstrap file is cached in each worker process for one hour and
   reused across lookups; results record `bootstrap_cached`,
   `bootstrap_sha256` and `bootstrap_fetched_at`. The sweep does not add
-  nameserver policy probes: those still need an explicit `authorized` entry.
+  nameserver probes: rate-limit and record checks need an explicit `authorized`
+  entry, and AXFR/recursion checks run only when scheduled or requested.
 
 ## Opt-in nameserver policy probes
 
 The tracked zones are `example.com.` and the swept `example.<tld>.` names. Tracking a
 nameserver does
-**not** authorize testing it. Enable DNS policy/content checks only for
+**not** authorize rate-limit or record testing. Enable those checks only for
 endpoints you own or have explicit authorization to test. RDAP is an opt-in
 enrichment of the tracked domain via IANA's bootstrap data. No probes run by
 default or on trace discovery.
 
+AXFR (`zone_transfer`) and recursion (`resolver_behavior`) are DNS protocol
+checks: a nameserver answers or refuses them like any other query, so they need
+**no** `authorized` entry. They run only against the zone's own published
+nameserver addresses: the public glue or resolved addresses of its NS hosts in
+the latest `dns_trace` evidence, at most 16 per zone. Run `dns_trace` first;
+without trace evidence there is nothing to test. See
+[AXFR and recursion checks](#axfr-and-recursion-checks).
+
 Create `local-policy/policy.yaml` (or set `GDO_POLICY_DIR` to an operator-owned
 host directory). Start with `authorized: []`. Add one entry to `authorized`
 per approved combination of `zone`, `endpoint` (public unicast IP, DNS port 53),
-and DNS `probe_type` (`zone_transfer`, `resolver_behavior`, `ns_rate_limit`,
+and DNS `probe_type` (`ns_rate_limit`,
 `mx_lookup`, `cname_lookup`, `caa_policy`, `spf_policy`, `dmarc_policy`,
-`dkim_key`, `dnssec_inventory`, `nameserver_content`, or `https_lookup`). The
+`dkim_key`, `dnssec_inventory`, `nameserver_content`, or `https_lookup`).
+Older `zone_transfer` and `resolver_behavior` entries are still accepted but
+ignored; the admin console marks them *Not needed*. The
 worker and CLI read the same file. Replace it atomically to add or revoke
 authorization, or [edit it in the admin console](admin.md#manage-the-authorization-policy).
 DKIM entries must include the same `parameters.selector` used
@@ -124,45 +135,20 @@ The `192.0.2.0/24` address is documentation-only; it will not be accepted as
 a live authorized endpoint.
 On a native install, set `GDO_POLICY_CONFIG` to the file path for both processes.
 
-For recursion only, configure a `recursion_fixture` mapping in that file:
-
-```yaml
-recursion_fixture:
-  zone: controlled.example.   # replace with a zone you control, outside the tracked zone
-  answer_ip: 192.0.2.1        # must match the fixture's wildcard A answer
-  observation_dir: observations
-```
-
-Serve the configured positive wildcard A answer for fresh names under the
-fixture zone. A trusted authoritative log adapter must publish `<token>.json`
-atomically in `observation_dir`, with `qname` (full canonical query name),
-`qtype: "A"`, and `observed_at` (UTC ISO 8601 timestamp). The directory is
-relative to `policy.yaml` unless absolute. Synchronize clocks and publish
-within two seconds of the DNS response. The stack consumes these files; it
-does not provision the fixture zone or log adapter. Without corroboration,
-a matching answer is indeterminate, not proof of recursion. Expire old
-observation files on the producer side.
-
-Use the override with the same project name for startup and CLI commands.
-Set `TRACKED_ZONE` and `AUTHORIZED_IP` to your allowlisted scope before running:
+For record and rate-limit checks, use the policy override with the same project
+name for startup and CLI commands. Set `TRACKED_ZONE` and `AUTHORIZED_IP` to your
+allowlisted scope before running:
 
 ```sh
 podman-compose -f compose.yaml -f compose.policy.yaml -p gdo-mvp up -d --build
 podman-compose -f compose.yaml -f compose.policy.yaml -p gdo-mvp --profile tools run -T --rm --no-deps cli \
-  probe run "$TRACKED_ZONE" --type zone_transfer --endpoint "$AUTHORIZED_IP" --wait
-podman-compose -f compose.yaml -f compose.policy.yaml -p gdo-mvp --profile tools run -T --rm --no-deps cli \
-  probe run "$TRACKED_ZONE" --type resolver_behavior --endpoint "$AUTHORIZED_IP" --wait
+  probe run "$TRACKED_ZONE" --type caa_policy --endpoint "$AUTHORIZED_IP" --wait
 ```
 
-- AXFR records a conclusive allow or refusal separately from interrupted or
-  failed transfers. Only metadata is retained, not transferred records.
-- `recursion_observed` violates the authoritative-only policy. `RA=1` alone
-  is not proof; neither a referral nor a refusal is a recursive answer.
 - Read `verdict`, `reason`, and `policy_result` in `probe status <run-id>`.
   `--wait` exit 0 means the observation is complete, not that policy passed.
   Revoked authorization before dispatch produces `not_run` without DNS traffic.
   Policy history is in ClickHouse `policy_events_read` and `policy_results_complete`.
-  Neither probe updates delegation inventory or runs response-rate experiments.
 
 DNS content probes preserve query attempts, response wire and typed RRsets.
 Available families include MX/address observations, bounded CNAME following,
@@ -184,6 +170,60 @@ to 1 MiB per response, three redirects and 30 seconds total. Results retain
 response digests, allowlisted cache/rate headers and non-personal registration
 fields; they do not retain raw JSON or registrant contact fields. RDAP data
 does not replace observed DNS delegation.
+
+### AXFR and recursion checks
+
+Pass one published nameserver address with `--endpoint`; the CLI rejects any
+other address and lists the known ones. The policy override is not needed. In
+the admin console, **All published nameservers** queues one task per address.
+Recurring fan-out needs migration `0022_protocol_recurring_fanout.sql`, which the
+`migrate` service applies; it allows one live recurring task per address instead
+of one per zone and check.
+
+```sh
+podman-compose -p gdo-mvp --profile tools run -T --rm --no-deps cli \
+  probe run "$TRACKED_ZONE" --type zone_transfer --endpoint "$PUBLISHED_NS_IP" --wait
+podman-compose -p gdo-mvp --profile tools run -T --rm --no-deps cli \
+  probe run "$TRACKED_ZONE" --type resolver_behavior --endpoint "$PUBLISHED_NS_IP" --wait
+```
+
+By default the recursion check follows Zonemaster NAMESERVER01: it asks the
+nameserver (RD=1) for an A record of one fresh random name under each of
+`iis.se.`, `icann.org.` and `ripe.net.`. It reports `recursion_observed` only if
+at least two names resolve (a non-authoritative answer, or a negative answer
+carrying the queried domain's SOA). One resolved name is `indeterminate`, all
+REFUSED responses are `recursion_refused`, and `RA=1` alone is never proof.
+Ingestion recomputes the verdict from the stored responses and rejects a result
+that does not match them. The worker only enforces public unicast addresses; the
+console, scheduler and CLI enforce "published" before admitting a task.
+
+Optionally, configure a `recursion_fixture` mapping in `policy.yaml` (the worker
+then needs the policy override). When the fixture can serve the target, the
+recursion check uses it instead of the out-of-zone names:
+
+```yaml
+recursion_fixture:
+  zone: controlled.example.   # replace with a zone you control, outside the tracked zone
+  answer_ip: 192.0.2.1        # must match the fixture's wildcard A answer
+  observation_dir: observations
+```
+
+Serve the configured positive wildcard A answer for fresh names under the
+fixture zone. A trusted authoritative log adapter must publish `<token>.json`
+atomically in `observation_dir`, with `qname` (full canonical query name),
+`qtype: "A"`, and `observed_at` (UTC ISO 8601 timestamp). The directory is
+relative to `policy.yaml` unless absolute. Synchronize clocks and publish
+within two seconds of the DNS response. The stack consumes these files; it
+does not provision the fixture zone or log adapter. Without corroboration,
+a matching answer is indeterminate, not proof of recursion. Expire old
+observation files on the producer side.
+
+- AXFR records a conclusive allow or refusal separately from interrupted or
+  failed transfers. Only metadata is retained, not transferred records.
+- `recursion_observed` violates the authoritative-only policy. `RA=1` alone
+  is not proof; neither a referral nor a refusal is a recursive answer.
+- Neither probe updates delegation inventory or runs response-rate experiments.
+- Read results with `probe status <run-id>` as for the other policy probes.
 
 ## Response-rate-limit measurement and analysis
 

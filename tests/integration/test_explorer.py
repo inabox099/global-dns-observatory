@@ -490,7 +490,7 @@ class ExplorerIntegration(unittest.TestCase):
         def connection():
             # The worker and the API share one store module; route each side to its own role.
             name = threading.current_thread().name
-            return connect(os.environ["EXPLORER_TEST_WORKER_DSN" if name.startswith(("discovery", "queue"))
+            return connect(os.environ["EXPLORER_TEST_WORKER_DSN" if name.startswith(("discovery", "lookup", "queue"))
                                       else "EXPLORER_TEST_API_DSN"])
 
         client = TestClient(main.app)

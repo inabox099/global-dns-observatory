@@ -109,6 +109,7 @@ export function message(value: unknown): string {
     for (const key of ["detail", "message", "reason", "title", "code"]) {
       const field = (value as Record<string, unknown>)[key];
       if (typeof field === "string") return field;
+      if (key === "detail" && field && typeof field === "object" && !Array.isArray(field)) return message(field);
     }
   }
   return "No further details were provided.";
@@ -120,12 +121,15 @@ export async function api<T>(url: string, signal: AbortSignal, body?: Entity | {
   });
   if (!res.ok) {
     const retry = res.headers.get("Retry-After");
-    throw new Error(`${res.status} · ${message(await res.json().catch(() => res.statusText))}${retry ? ` · Retry-After: ${retry}` : ""}`);
+    throw new HttpError(res.status, `${res.status} · ${message(await res.json().catch(() => res.statusText))}${retry ? ` · Retry-After: ${retry}` : ""}`);
   }
   return res.json();
 }
+export class HttpError extends Error {
+  constructor(readonly status: number, text: string, readonly body?: unknown) { super(text); }
+}
 
-type Read<T> = {url: string; data?: T; error?: string};
+type Read<T> = {url: string; data?: T; error?: string; status?: number};
 export function useRead<T>(url: string | null, delay = 0, revision = 0) {
   const [read, setRead] = useState<Read<T>>();
   useEffect(() => {
@@ -136,7 +140,7 @@ export function useRead<T>(url: string | null, delay = 0, revision = 0) {
       api<T>(url, controller.signal).then(data => {
         if (!controller.signal.aborted) setRead({url, data});
       }).catch(e => {
-        if (!controller.signal.aborted) setRead({url, error: message(e)});
+        if (!controller.signal.aborted) setRead({url, error: message(e), status: e instanceof HttpError ? e.status : undefined});
       });
     }, delay);
     return () => { clearTimeout(timer); controller.abort(); };
@@ -199,7 +203,44 @@ export async function send<T>(url: string, method: string, body?: unknown, csv?:
     const detail = await res.json().catch(() => res.statusText);
     const text = Array.isArray((detail as {detail?: unknown})?.detail) ?
       (detail as {detail: {msg?: string}[]}).detail.map(d => d.msg).join("; ") : message(detail);
-    throw new Error(`${res.status} · ${text}`);
+    throw new HttpError(res.status, `${res.status} · ${text}`, detail);
   }
   return res.status === 204 ? (undefined as T) : res.json();
+}
+
+export interface QueryOptions {
+  rd: boolean; cd: boolean; ad: boolean; do: boolean; edns: boolean; bufsize: number; nsid: boolean; cookie: boolean;
+  ecs: string | null; tcp: boolean; timeout: number; retries: number; family: "any" | "v4" | "v6"; trace: boolean;
+  only_first: boolean; all_addresses: boolean;
+}
+export type ServerMode = "resolver" | "all" | "authoritative" | "parent" | "custom";
+export interface PublicResolver {id: string; label: string; addresses: string[]}
+export type LookupServerSource = {mode: ServerMode; resolvers?: PublicResolver[]; custom?: string[]};
+export interface LookupOptions {
+  types: string[]; quick_types: string[]; modes: (ServerMode | "selected")[]; defaults: QueryOptions;
+  limits: {custom_servers: number; line_length: number}; resolvers: PublicResolver[];
+}
+export interface LookupRequest {
+  types: string[]; qclass: "IN" | "CH"; total: number; options: QueryOptions;
+  servers: LookupServerSource | {mode: "selected"; sources: LookupServerSource[]};
+  names?: {name: string; input: string; ptr: boolean}[];
+}
+export interface LookupStatus {
+  id: string; state: "queued" | "running" | "complete" | "partial" | "failed"; created_at: string; updated_at: string;
+  cancel_requested: boolean; request: LookupRequest; name_count: number;
+  progress: {items_done: number; items_total: number; queries: number} | null;
+  summary: {outcomes?: Record<string, number>; queries?: number; records?: number; differing_items?: number;
+    reason: string; finished_at?: string} | null;
+}
+export interface Rejected {line: number; input: string; reason: string}
+export interface LookupReceipt {id: string; state: string; total: number; names: number; rejected: Rejected[];
+  rejected_count: number; joined: boolean}
+export interface LookupRecord {section: number; idx: number; owner: string; ttl: number; class: string; type: string; rdata: string}
+export interface LookupRow {
+  item: number; ord: number; step: "query" | "trace"; name: string; qtype: string; qclass: string; server_mode: ServerMode;
+  server_label: string | null; server_host: string | null; zone: string | null; address: string | null;
+  transport: "udp" | "tcp" | null; rcode: string | null; flags: string | null; nsid: string | null;
+  edns: {version: number; udp: number; flags: string[]; options: {code: number; name: string; value: string}[]} | null;
+  size: number | null; messages: number | null; elapsed_ms: number | null; truncated_retry: boolean; error: string | null;
+  record_count: number; answer_digest: string | null; observed_at: string; records: LookupRecord[]; records_truncated: boolean;
 }

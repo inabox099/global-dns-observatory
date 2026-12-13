@@ -51,8 +51,10 @@ podman-compose -p "$P" -f compose.yaml -f compose.policy.yaml \
 
 The scheduler, worker and API need the same policy directory for these checks.
 Do not grant authorization merely to clear a blocked timer. Without a scope
-the schedule cannot submit the check. DNS trace and RDAP do not need an
-endpoint grant. The API has neither RabbitMQ credentials nor a container socket.
+the schedule cannot submit the check. DNS trace, RDAP, AXFR (`zone_transfer`)
+and recursion (`resolver_behavior`) do not need an endpoint grant; AXFR and
+recursion run only against the zone's published nameserver addresses (see
+[Configure a zone](#configure-a-zone)). The API has neither RabbitMQ credentials nor a container socket.
 To let the console edit the policy, see the next section.
 
 ## Manage the authorization policy
@@ -105,9 +107,13 @@ The console refuses a policy the worker could not use safely:
 - zones other than the primary target (`example.com.` here; `PRIMARY_TARGET`) and
   `<label>.<tld>.` (`SWEEP_LABEL`; both in `src/global_dns_observatory/sweep/targets.py`), non-public or non-unicast endpoint
   addresses, and duplicate entries;
-- authorizations that would be denied: `resolver_behavior` needs the recursion
-  fixture (a zone outside the tested zone), `ns_rate_limit` needs a rate-limit plan
+- new `zone_transfer` or `resolver_behavior` authorizations: these DNS protocol
+  checks need none. Existing entries are kept, ignored and marked *Not needed*;
+  remove them when convenient;
+- authorizations that would be denied: `ns_rate_limit` needs a rate-limit plan
   that fits the zone, and `dkim_key` needs exactly one `selector`;
+- an invalid recursion fixture (zone name, IPv4 answer address). A fixture zone
+  inside a tested zone is not used for that zone; the out-of-zone method runs instead;
 - a fixture observation directory that is absolute or leaves the policy directory;
 - rate-limit plans outside the CLI bounds: 1–16 query classes, 1–6 strictly
   increasing rates of at most 1,000 qps each, at least 2 queries per stage,
@@ -165,11 +171,18 @@ source has changed since the page loaded, reload the configuration before retryi
    to daily. Removing its override makes that member follow the weekly default
    again. An explicit off stays off even if the group default changes.
 4. Choose an exact, existing policy scope on the zone for any endpoint-based
-   recurring check. A group can supply cadence, never an endpoint authorization.
+   recurring record check. A group can supply cadence, never an endpoint authorization.
    Authorizations come only from the [policy](#manage-the-authorization-policy).
-   The one-time initial-check controls can submit transfer, resolver-behavior
-   and rate-limit tasks only for exact scopes authorized by the current policy.
-   They are operator-triggered, never run on inventory changes, and are not
+   AXFR (`zone_transfer`) and recursion (`resolver_behavior`) need no
+   authorization: choose **All published nameservers** (one task per address
+   each period) or one published address. Addresses come from the zone's
+   latest `dns_trace` (at most 16); until a trace has run the check shows
+   *Run dns_trace first*. A selected address that is no longer published is
+   skipped until it returns. The optional recursion fixture is used only when
+   configured in the policy; otherwise recursion is tested with out-of-zone names.
+   The one-time initial-check control can submit a rate-limit task only for
+   an exact scope authorized by the current policy.
+   It is operator-triggered, never runs on inventory changes, and is not
    recurring. Rate-limit confirmation shows the configured send and time bounds.
    Only zones with an active manual inventory entry can be submitted. Each
    zone/probe pair is deduplicated to its first task; use the existing CLI with
@@ -181,7 +194,8 @@ The console shows the run ID; use Grafana for results.
 
 To request a routine check immediately, select a zone in **Zone inventory**, expand
 the desired check under **Probe intervals**, and choose **Run now**. For a record
-check, first select an authorized scope. The button queues one manual run even if
+check, first select an authorized scope. For AXFR or recursion, choose all published
+nameservers or one address; all queues one task per address. The button queues one manual run even if
 recurrence is off or paused; it does not save edits or move the next due time.
 Repeat clicks for the same zone, check and scope return the same run ID while that
 manual request is queued or running. After it finishes you can request a fresh run.
@@ -192,6 +206,26 @@ in the future. Intervals describe desired cadence, not guaranteed throughput:
 the existing worker, queue and daily attempt limits still apply. Missed periods
 are not replayed. A recurring pause stops new recurring submissions, not tasks
 already admitted, manual work or the IANA sweep.
+
+## Public resolvers
+
+**Public resolvers** lists the recursive resolvers that the Explorer
+[DNS lookup](explorer.md#dns-lookup) page offers. Migration
+`0021_explorer_lookup.sql` seeds Google, Cloudflare, Quad9, OpenDNS, AdGuard,
+DNS.SB, Yandex and Comodo. Each resolver has an id (1–32 lowercase letters,
+digits or hyphens, fixed once created), a label, 1–16 addresses and an order
+number; the list is sorted by order, then id. Only public unicast IPv4 and
+IPv6 addresses are accepted, and duplicates are dropped. Lookups always use
+port 53.
+
+Disabled resolvers stay in the list but are hidden from the Explorer and not
+used by new lookups. The Explorer preselects Quad9 (`9.9.9.9`) if enabled,
+or the first enabled resolver otherwise. API requests in `resolver` mode that
+omit a resolver still use the first enabled one. Lookups already submitted keep the resolver addresses
+they were submitted with. Changes take effect immediately, without restarting
+the Explorer, and like other console edits they need the current
+configuration revision: if someone else saved first, reload and retry.
+Changing a resolver never sends a query.
 
 ## Operate and disable
 

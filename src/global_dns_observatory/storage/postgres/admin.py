@@ -1,6 +1,8 @@
 """Admin configuration and explicit queue submissions; probes execute only on workers."""
 import hashlib
+import ipaddress
 import json
+import re
 from contextlib import contextmanager
 from typing import get_args
 from uuid import UUID, uuid4
@@ -473,3 +475,70 @@ def policy_impact(dsn: str, removed: list[dict]) -> dict:
             "AND r.probe_type=p.probe_type AND r.endpoint=p.endpoint AND r.parameters=p.probe_options "
             "WHERE p.state IN ('queued','dispatched','running')", (scopes,)).fetchone())["n"]
         return {"schedules": schedules, "live_tasks": live}
+
+
+RESOLVER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
+_PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
+_SPECIAL_V6 = tuple(map(ipaddress.IPv6Network, ("2001::/23", "2002::/16")))
+
+
+def _resolver_address(value: str) -> str:
+    """A public unicast host address; the Explorer worker sends lookups only to these, on port 53."""
+    try:
+        address = ipaddress.ip_address(value.strip())
+    except ValueError as exc:
+        raise ValueError(f"{value!r} is not an IP address") from exc
+    public = address.is_global and not address.is_multicast and not address.is_reserved
+    if isinstance(address, ipaddress.IPv6Address):
+        public = public and address.scope_id is None and address in _PUBLIC_V6 \
+            and not any(address in net for net in _SPECIAL_V6)
+    if not public:
+        raise ValueError(f"{address} is not a public unicast address")
+    return address.compressed
+
+
+def _resolver(label: str, addresses: list[str]) -> tuple[str, list[str]]:
+    label = label.strip()
+    if not 1 <= len(label) <= 80:
+        raise ValueError("Resolver label must be 1-80 characters")
+    unique = list(dict.fromkeys(_resolver_address(a) for a in addresses))
+    if not 1 <= len(unique) <= 16:
+        raise ValueError("A resolver needs 1-16 addresses")
+    return label, unique
+
+
+def resolvers(dsn: str) -> dict:
+    with connect(dsn) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        revision = required(c.execute("SELECT revision FROM gdo_admin.settings").fetchone())["revision"]
+        rows = c.execute("SELECT id,label,host(a) AS address,enabled,position,updated_at FROM gdo_admin.public_resolver "
+                         "CROSS JOIN LATERAL unnest(addresses) WITH ORDINALITY AS u(a,n) ORDER BY position,id,n").fetchall()
+    listed: dict[str, dict] = {}
+    for r in rows:
+        entry = listed.setdefault(r["id"], {k: r[k] for k in ("id", "label", "enabled", "position", "updated_at")}
+                                  | {"addresses": []})
+        entry["addresses"].append(r["address"])
+    return {"revision": revision, "resolvers": list(listed.values())}
+
+
+def save_resolver(dsn: str, revision: int, resolver_id: str, label: str, addresses: list[str], enabled: bool,
+                  position: int, *, create: bool) -> None:
+    if not RESOLVER_ID.fullmatch(resolver_id):
+        raise ValueError("Resolver id must be 1-32 lowercase letters, digits or hyphens")
+    label, unique = _resolver(label, addresses)
+    with _write(dsn, revision, f"{'add' if create else 'edit'} resolver {resolver_id}") as c:
+        values = (label, unique, enabled, position, resolver_id)
+        if create:
+            if c.execute("SELECT 1 FROM gdo_admin.public_resolver WHERE id=%s", (resolver_id,)).fetchone():
+                raise Conflict("A resolver already has that id")
+            c.execute("INSERT INTO gdo_admin.public_resolver(label,addresses,enabled,position,id) "
+                      "VALUES(%s,%s::inet[],%s,%s,%s)", values)
+        elif not c.execute("UPDATE gdo_admin.public_resolver SET label=%s,addresses=%s::inet[],enabled=%s,"
+                           "position=%s,updated_at=now() WHERE id=%s", values).rowcount:
+            raise NotFound("No such resolver")
+
+
+def delete_resolver(dsn: str, revision: int, resolver_id: str) -> None:
+    with _write(dsn, revision, f"delete resolver {resolver_id}") as c:
+        if not c.execute("DELETE FROM gdo_admin.public_resolver WHERE id=%s", (resolver_id,)).rowcount:
+            raise NotFound("No such resolver")

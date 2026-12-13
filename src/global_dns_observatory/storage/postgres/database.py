@@ -841,6 +841,14 @@ def provision_explorer(dsn: str, api_password: str, worker_password: str) -> Non
             conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION gdo_explorer.schedule_managed(interval,integer) TO {}")
                          .format(sql.Identifier(role)))
         conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.enqueue_managed(uuid,text[],interval) TO gdo_explorer_api")
+        # DNS lookups: the API admits, reads and cancels; only the worker sends queries and stores results.
+        conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.submit_lookup(jsonb,text,text),"
+                     "gdo_explorer.cancel_lookup(uuid,text) TO gdo_explorer_api")
+        conn.execute("GRANT SELECT ON gdo_explorer.lookups,gdo_explorer.lookup_query,gdo_explorer.lookup_record,"
+                     "gdo_explorer.resolvers TO gdo_explorer_api")
+        conn.execute("GRANT SELECT,INSERT,DELETE ON gdo_explorer.lookup_query,gdo_explorer.lookup_record "
+                     "TO gdo_explorer_worker")
+        conn.execute("GRANT SELECT ON gdo_explorer.lookups,gdo_explorer.resolvers TO gdo_explorer_worker")
 
 
 def provision_admin(dsn: str, password: str) -> None:

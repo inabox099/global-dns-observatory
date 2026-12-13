@@ -58,6 +58,17 @@ class Membership(Revision):
     group_id: UUID | None
 
 
+class Resolver(Revision):
+    label: str = Field(min_length=1, max_length=80)
+    addresses: list[str] = Field(min_length=1, max_length=16)
+    enabled: bool = True
+    position: StrictInt = Field(default=0, ge=0, le=100_000)
+
+
+class NewResolver(Resolver):
+    id: str = Field(min_length=1, max_length=32)
+
+
 class Scope(Body):
     endpoint: str
     parameters: dict[str, str] = Field(default_factory=dict)
@@ -271,6 +282,27 @@ def create_app() -> FastAPI:
     @app.put(API + "/recurrence")
     def pause(req: Request, data: Pause):
         admin.set_paused(req.app.state.dsn, data.revision, data.paused)
+        return {}
+
+    @app.get(API + "/resolvers")
+    def resolver_list(req: Request):
+        return admin.resolvers(req.app.state.dsn)
+
+    @app.post(API + "/resolvers")
+    def resolver_add(req: Request, data: NewResolver):
+        admin.save_resolver(req.app.state.dsn, data.revision, data.id, data.label, data.addresses, data.enabled,
+                            data.position, create=True)
+        return {}
+
+    @app.put(API + "/resolvers/{resolver}")
+    def resolver_edit(req: Request, resolver: str, data: Resolver):
+        admin.save_resolver(req.app.state.dsn, data.revision, resolver, data.label, data.addresses, data.enabled,
+                            data.position, create=False)
+        return {}
+
+    @app.delete(API + "/resolvers/{resolver}")
+    def resolver_delete(req: Request, resolver: str, revision: Annotated[int, Query(ge=0)]):
+        admin.delete_resolver(req.app.state.dsn, revision, resolver)
         return {}
 
     @app.get(API + "/policy")

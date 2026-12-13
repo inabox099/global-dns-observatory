@@ -6,6 +6,8 @@ import re
 from global_dns_observatory.contracts.models import canonical
 
 _LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+# DNS lookups may also ask for service owners (_dmarc, _443._tcp) and a leading wildcard label.
+_SERVICE_LABEL = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 _EXCLUDED = frozenset({
     "local", "localhost", "invalid", "test", "example", "onion", "alt", "internal",
     "home.arpa", "resolver.arpa", "ipv4only.arpa", "empty.as112.arpa",
@@ -61,14 +63,17 @@ def _excluded_reverse(labels: list[str]) -> bool:
     return not network.is_global or network.is_multicast or network.is_reserved
 
 
-def public_name(name: str) -> str:
+def public_name(name: str, *, service_labels: bool = False) -> str:
     if not isinstance(name, str) or not 1 <= len(name) <= 255 or "\\" in name:
         raise ValueError("invalid_dns_name")
     target = canonical(name)
     if name == ".":
         return target
     labels = target[:-1].split(".")
-    if not all(_LABEL.fullmatch(label) for label in labels) or labels[-1].isdigit():
+    pattern = _SERVICE_LABEL if service_labels else _LABEL
+    checked = labels[1:] if service_labels and labels[0] == "*" else labels
+    if (not checked or not all(pattern.fullmatch(label) for label in checked)
+            or not _LABEL.fullmatch(labels[-1]) or labels[-1].isdigit()):
         raise ValueError("invalid_dns_name")
     if any(".".join(labels[i:]) in _EXCLUDED for i in range(len(labels))) or _excluded_reverse(labels):
         raise ValueError("excluded_namespace")

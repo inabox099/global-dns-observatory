@@ -9,9 +9,10 @@ nameserver addresses answered authoritatively.
   IANA's TLD list with RDAP enrichment. Review current inventory and run
   history in Grafana.
 - **Explorer:** Search for public zones and nameservers without
-  adding them to the operator inventory.
-- **Admin console:** Manage inventory, zone groups, and recurring
-  probe schedules.
+  adding them to the operator inventory, and run bulk DNS lookups against
+  public resolvers or nameservers.
+- **Admin console:** Manage inventory, zone groups, recurring
+  probe schedules, and the public resolvers offered for lookups.
 
 The base stack does not initiate DNS probes on startup or enable recurring
 schedules. The operator CLI ships with a fixed primary target (`example.com.`)
@@ -74,8 +75,8 @@ Do not add `-v` unless you intend to delete its volumes.
 | Guide | What it covers |
 | --- | --- |
 | [Operator guide](docs/operations.md) | Sweeps, authorized policy probes, dashboards, recovery, and upgrades |
-| [DNS explorer](docs/explorer.md) | Zone and nameserver search, DNSSEC, and managed zones |
-| [Admin console](docs/admin.md) | Inventory, recurring schedules, and authorization policy |
+| [DNS explorer](docs/explorer.md) | Zone and nameserver search, DNS lookup, DNSSEC, and managed zones |
+| [Admin console](docs/admin.md) | Inventory, recurring schedules, authorization policy, and public resolvers |
 | [Architecture](docs/architecture.md) and [database](docs/database.md) | Service boundaries, storage, and data flow |
 | [Design spec](docs/spec.md), [discovery](docs/discovery.md), and [probes](docs/probes.md) | Design details and planned work |
 

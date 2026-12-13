@@ -1,6 +1,4 @@
 """Public explorer; all network measurement is performed by a separate worker."""
-import hashlib
-import hmac
 import logging
 import os
 from datetime import datetime
@@ -14,7 +12,8 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import accounts, managed, store
+from . import accounts, lookups, managed, store
+from .admission import client_key
 from .discovery_policy import public_name
 from .health import zone_health
 from .names import canonical_name
@@ -120,13 +119,7 @@ def job_status(row):
 
 
 def submit_job(kind: str, name: str, request: Request):
-    # Never use caller-supplied forwarding headers as a limiter identity.
-    secret = os.environ.get("EXPLORER_RATE_KEY") or os.environ.get("POSTGRES_PASSWORD")
-    if not secret:
-        raise HTTPException(503, "Discovery submission not configured")
-    peer = request.client.host if request.client else "unknown"
-    key = hmac.new(secret.encode(), peer.encode(), hashlib.sha256).hexdigest()
-    receipt = store.submit(kind, name, key)
+    receipt = store.submit(kind, name, client_key(request))
     if receipt["retry_after"]:
         raise HTTPException(429, "Discovery limit reached; try again later",
                             headers={"Retry-After": str(receipt["retry_after"])})
@@ -145,7 +138,7 @@ def request_discovery(body: Discovery, request: Request, response: Response):
 @app.get("/api/v1/discoveries/{job_id}")
 def read_job(job_id: UUID):
     row = store.job(job_id)
-    if row and row["kind"] == "rdap":
+    if row and row["kind"] in ("rdap", "lookup"):
         raise HTTPException(404, "Discovery job not found")
     return job_status(row)
 
@@ -312,6 +305,7 @@ def graph(run_id: UUID):
 
 app.include_router(accounts.router)
 app.include_router(managed.router)
+app.include_router(lookups.router)
 
 static = Path(os.environ.get("EXPLORER_STATIC_DIR", "web/explorer/dist"))
 if static.is_dir():

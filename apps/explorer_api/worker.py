@@ -14,6 +14,7 @@ log = logging.getLogger(__name__)
 
 LOCK = 830015
 SLOTS = int(os.environ.get("EXPLORER_WORKER_SLOTS", "8"))
+LOOKUP_SLOTS = int(os.environ.get("EXPLORER_LOOKUP_SLOTS", "4"))
 POLL = 5.0
 HOUSEKEEPING = 3600.0
 MAINTENANCE = 60.0
@@ -33,20 +34,53 @@ def housekeep(conn, recover: bool) -> None:
     conn.execute("DELETE FROM gdo_explorer.member WHERE run_id IN (SELECT id FROM gdo_explorer.job "
                  "WHERE state IN ('complete','partial') AND updated_at < now()-interval '30 days')")
     conn.execute("UPDATE gdo_explorer.job SET state='expired',payload=NULL WHERE state IN ('complete','partial') "
-                 "AND updated_at < now()-interval '30 days'")
-    conn.execute("DELETE FROM gdo_explorer.job WHERE state IN ('expired','failed') AND updated_at < now()-interval '60 days'")
+                 "AND kind<>'lookup' AND updated_at < now()-interval '30 days'")
+    conn.execute("DELETE FROM gdo_explorer.job WHERE state IN ('expired','failed') AND kind<>'lookup' "
+                 "AND updated_at < now()-interval '60 days'")
     conn.commit()
+    expired = conn.execute("SELECT id FROM gdo_explorer.job WHERE kind='lookup' AND state IN "
+                           "('complete','partial','failed') AND updated_at < now()-interval '30 days'").fetchall()
+    conn.commit()
+    for row in expired:
+        # One transaction per lookup: a large result cascades to many rows.
+        with conn.transaction():
+            conn.execute("SET LOCAL statement_timeout='10min'")
+            conn.execute("DELETE FROM gdo_explorer.job WHERE id=%s", (row["id"],))
 
 
 def claim(conn):
     row = conn.execute("UPDATE gdo_explorer.job SET state='running',updated_at=now() WHERE id="
-                       "(SELECT id FROM gdo_explorer.job WHERE state='queued' ORDER BY priority DESC,created_at "
-                       "FOR UPDATE SKIP LOCKED LIMIT 1) RETURNING id,kind,name").fetchone()
+                       "(SELECT id FROM gdo_explorer.job WHERE state='queued' AND kind<>'lookup' "
+                       "ORDER BY priority DESC,created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
+                       "RETURNING id,kind,name").fetchone()
     conn.commit()
     return row
 
 
+def claim_lookup(conn):
+    row = conn.execute("UPDATE gdo_explorer.job SET state='running',updated_at=now() WHERE id="
+                       "(SELECT id FROM gdo_explorer.job WHERE state='queued' AND kind='lookup' "
+                       "ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1) "
+                       "RETURNING id,kind,name,payload").fetchone()
+    conn.commit()
+    return row
+
+
+def process_lookup(row) -> None:
+    from .lookup import execute
+    try:
+        execute(row["id"], row["payload"]["request"], store.connection)
+    except Exception:
+        log.exception("Lookup failed for job %s", row["id"])
+        with store.connection() as conn:
+            conn.execute("UPDATE gdo_explorer.job SET state='failed',updated_at=now(),"
+                         "payload=jsonb_set(payload,'{summary}','{\"reason\":\"failed\"}') WHERE id=%s", (row["id"],))
+
+
 def process(row) -> None:
+    if row["kind"] == "lookup":
+        process_lookup(row)
+        return
     with store.connection() as conn:
         try:
             payload = (collect_registration(row["name"]) if row["kind"] == "rdap"
@@ -136,7 +170,7 @@ def work_one() -> bool:
         if not locked(conn):
             return False
         housekeep(conn, recover=True)
-        row = claim(conn)
+        row = claim(conn) or claim_lookup(conn)
         if not row:
             return False
         process(row)
@@ -157,6 +191,29 @@ def run(row, slots: threading.BoundedSemaphore) -> None:
         slots.release()
 
 
+def lane(claimer, slots_count: int, wake: threading.Event, stop: threading.Event, prefix: str) -> None:
+    """Claim and run one kind of job; discovery and lookups have separate slots so neither starves the other."""
+    slots = threading.BoundedSemaphore(slots_count)
+    with store.connection() as conn, ThreadPoolExecutor(slots_count, thread_name_prefix=prefix) as pool:
+        conn.autocommit = True
+        while not stop.is_set():
+            slots.acquire()
+            while True:
+                wake.clear()
+                try:
+                    row = claimer(conn)
+                except Exception:
+                    log.exception("Claim failed in the %s lane", prefix)
+                    row = None
+                if row is not None or stop.is_set():
+                    break
+                wake.wait(POLL)
+            if row is None:
+                slots.release()
+                return
+            pool.submit(run, row, slots)
+
+
 def serve(stop: threading.Event | None = None) -> None:
     stop = stop or threading.Event()
     with store.connection() as conn:
@@ -168,19 +225,26 @@ def serve(stop: threading.Event | None = None) -> None:
         swept = time.monotonic()
         conn.execute("LISTEN gdo_explorer_job")
         threading.Thread(target=maintain, args=(stop,), name="maintenance", daemon=True).start()
-        slots = threading.BoundedSemaphore(SLOTS)
-        with ThreadPoolExecutor(SLOTS, thread_name_prefix="discovery") as pool:
+        wakes = [threading.Event(), threading.Event()]
+        lanes = [threading.Thread(target=lane, args=(claimer, slots, wake, stop, prefix), name=prefix)
+                 for (claimer, slots, prefix), wake in zip(
+                     ((claim, SLOTS, "discovery"), (claim_lookup, LOOKUP_SLOTS, "lookup")), wakes)]
+        for thread in lanes:
+            thread.start()
+        try:
             while not stop.is_set():
-                slots.acquire()
-                while (row := claim(conn)) is None:
-                    if stop.is_set():
-                        return
-                    for _ in conn.notifies(timeout=POLL, stop_after=1):
-                        pass
-                    if time.monotonic() - swept > HOUSEKEEPING:
-                        housekeep(conn, recover=False)
-                        swept = time.monotonic()
-                pool.submit(run, row, slots)
+                for _ in conn.notifies(timeout=POLL, stop_after=1):
+                    for wake in wakes:
+                        wake.set()
+                if time.monotonic() - swept > HOUSEKEEPING:
+                    housekeep(conn, recover=False)
+                    swept = time.monotonic()
+        finally:
+            stop.set()
+            for wake in wakes:
+                wake.set()
+            for thread in lanes:
+                thread.join()
 
 
 if __name__ == "__main__":

@@ -18,3 +18,5 @@ th,td{padding:.45rem .65rem;border-bottom:1px solid #dfe6e7;vertical-align:top}t
 font-size:.75rem;font-weight:700;border-radius:.6rem;background:#fde9c8;color:#6b4300}
 label.check{font-weight:500}label.check input{margin:0 .3rem 0 0}.cells input{margin:0;width:100%;min-width:5rem}
 .review{border:2px solid #a47713;border-radius:.4rem;padding:.4rem 1rem;margin:1rem 0}.actions{margin-top:1.2rem}
+.resolver-form{display:flex;flex-wrap:wrap;gap:.2rem 1rem;align-items:end}.resolver-form label{margin:.3rem 0}
+.resolver-form input[type=number]{width:6rem}table.resolvers code{white-space:nowrap}

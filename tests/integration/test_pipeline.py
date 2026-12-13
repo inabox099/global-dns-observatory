@@ -209,6 +209,8 @@ class PipelineTests(unittest.TestCase):
                     for event in self.out_of_zone_events(forged, **claim):
                         db.ingest(self.dsn, event)
                 self.assertNotEqual(db.status(self.dsn, forged.task_id)["state"], "complete")
+                # The rejected task stays live; release it so the scheduler can dispatch the next grant.
+                self.finish_tasks("expired")
 
     def test_published_endpoints_are_the_targets_own_nameserver_addresses(self):
         with db.connect(self.dsn) as conn:
@@ -939,7 +941,7 @@ class PipelineTests(unittest.TestCase):
     def test_inventory_admits_only_the_primary_target_and_sweep_zones(self):
         data = {"version": 1, "source": "sweep-test", "entries": [{"zone": sweep_zone("xyz")}]}
         db.apply_inventory(self.dsn, data, PRIMARY_TARGET)
-        for zone in ("example.com.", f"{SWEEP_LABEL}.example.com.", f"not{SWEEP_LABEL}.com."):
+        for zone in ("unrelated.com.", f"{SWEEP_LABEL}.unrelated.com.", f"not{SWEEP_LABEL}.com."):
             with self.assertRaises(ValueError):
                 db.apply_inventory(self.dsn, {**data, "source": "bad-" + zone, "entries": [{"zone": zone}]}, PRIMARY_TARGET)
 

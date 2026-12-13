@@ -1,6 +1,7 @@
 import {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
 import {api, message, path, sameName, send, useRead, type Detail, type Entity, type Job, type Kind, type Me, type Snapshot} from "./api";
+import {LookupView} from "./Lookup";
 import {AccountMenu, InviteView, SignIn} from "./Account";
 import {ManagedView} from "./Managed";
 import {GraphTab, Observations, ServerView, Validation, ZoneServers} from "./Evidence";
@@ -15,11 +16,14 @@ function selection(): Selection | null {
   const p = new URLSearchParams(location.hash.slice(1)), kind = p.get("kind"), name = p.get("name");
   return (kind === "zone" || kind === "nameserver") && name ? {kind,name,run_id:p.get("run_id") || undefined} : null;
 }
-type Page = {view: "managed"; org: string | null} | {view: "invite"; token: string} | null;
+type Page = {view: "managed"; org: string | null} | {view: "invite"; token: string} | {view: "lookup"; id: string | null} | null;
 function page(): Page {
-  const p = new URLSearchParams(location.hash.slice(1)), invite = p.get("invite");
-  return invite ? {view: "invite", token: invite} : p.get("view") === "managed" ? {view: "managed", org: p.get("org")} : null;
+  const p = new URLSearchParams(location.hash.slice(1)), invite = p.get("invite"), view = p.get("view");
+  return invite ? {view: "invite", token: invite} : view === "managed" ? {view: "managed", org: p.get("org")} :
+    view === "lookup" ? {view: "lookup", id: p.get("id")} : null;
 }
+/** `#q=name` opens a stored observation, or discovers the name as a zone and, below an apex, as a nameserver. */
+const requested = () => new URLSearchParams(location.hash.slice(1)).get("q")?.trim() || null;
 function AddToOrg({me, zone}: {me: Me; zone: string}) {
   const orgs = me.organizations;
   const [org,setOrg] = useState(orgs[0]?.id ?? ""), [state,setState] = useState<{busy?: boolean; ok?: string; error?: string}>({});
@@ -38,8 +42,9 @@ function AddToOrg({me, zone}: {me: Me; zone: string}) {
       <button disabled={state.busy} onClick={() => void add()}>Add to {orgs.length > 1 ? "organization" : target.name}</button>}
     {state.error && <span role="alert">{state.error}</span>}</div>;
 }
-function go({kind,name,run_id}: Selection) {
-  location.hash = new URLSearchParams({kind,name,...(run_id && {run_id})}).toString();
+function go({kind,name,run_id}: Selection, replace = false) {
+  const hash = new URLSearchParams({kind,name,...(run_id && {run_id})}).toString();
+  if (replace) location.replace(`#${hash}`); else location.hash = hash;
 }
 function History({snapshot}: {snapshot: Snapshot}) {
   const {kind,name} = snapshot.entity;
@@ -64,6 +69,11 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
     ["Addresses","Timings","Configuration","Zones","Delegation graph","DNSSEC","Evidence","History"];
   const [tab,setTab] = useState(tabs[0]);
   const [testQuery,setTestQuery] = useState("");
+  const missing = read?.status === 404 && !run_id, started = useRef(false);
+  useEffect(() => {
+    // A link to a name without stored evidence starts discovery once instead of showing an error.
+    if (missing && !started.current) {started.current = true; discover({kind,name});}
+  },[missing]);
   function showTests(query: string) {
     setTestQuery(query); setTab("Tests"); document.getElementById(`tab-${tabs.indexOf("Tests")}`)?.scrollIntoView?.({block: "nearest"});
   }
@@ -74,7 +84,8 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
     <div className="actions">{kind === "zone" && me?.user && data && <AddToOrg me={me} zone={data.snapshot.entity.name}/>}
       {run_id && <button onClick={() => go({kind,name})}>View latest</button>}
       <button disabled={busy} onClick={() => discover({kind,name})}>{data ? "Rediscover" : "Discover now"}</button></div></div>
-    {read?.error ? <p role="alert">Could not load snapshot: {read.error}</p> : !data ? <p role="status">Loading snapshot…</p> : <>
+    {missing ? <p className="empty">No stored observation of {name} as a {kind} yet; discovering it from the root.</p> :
+      read?.error ? <p role="alert">Could not load snapshot: {read.error}</p> : !data ? <p role="status">Loading snapshot…</p> : <>
       <dl className="meta"><div><dt>Completeness</dt><dd>{data.snapshot.completeness}</dd></div><div><dt>Observed at</dt><dd>{data.snapshot.observed_at}</dd></div>
         <div><dt>DNSSEC</dt><dd>{data.dnssec.status}</dd></div><div><dt>Run ID</dt><dd>{data.snapshot.run_id}</dd></div></dl>
       <p className="reason">{data.apex && <>Apex: <strong>{data.apex}</strong> · </>}{data.snapshot.reason}</p>
@@ -108,7 +119,11 @@ function App() {
       operation.current?.abort(); operation.current = null; setBusy(false); setError(""); setNotice("");
       const current = selection(); setSelected(current); setQuery(""); setSubmitted("");
       setCurrent(page()); setSigningIn(false);
+      const q = requested();
+      if (q) void open(q);
     };
+    const q = requested();
+    if (q) void open(q);
     window.addEventListener("hashchange",change);
     return () => {window.removeEventListener("hashchange",change); operation.current?.abort();};
   },[]);
@@ -117,8 +132,8 @@ function App() {
   function edit() {
     operation.current?.abort(); operation.current = null; setBusy(false); setNotice(""); setError(""); setSubmitted("");
   }
-  function show(e: Selection) {
-    setQuery(""); setSubmitted(""); setNotice(""); setError(""); go(e);
+  function show(e: Selection, replace = false) {
+    setQuery(""); setSubmitted(""); setNotice(""); setError(""); go(e,replace);
   }
   async function lookup(q: string) {
     if (operation.current) return;
@@ -137,33 +152,53 @@ function App() {
       if (operation.current === controller) {operation.current = null; setBusy(false);}
     }
   }
-  async function perform(entity: Entity) {
+  async function run(task: (signal: AbortSignal) => Promise<void>) {
     if (operation.current) return;
     const controller = new AbortController(), {signal} = controller;
     operation.current = controller; setBusy(true); setError(""); setNotice("");
     try {
-      setNotice(`Submitting discovery for ${entity.name}…`);
-      let job = await api<Job>("discoveries",signal,entity);
-      while (["queued","running"].includes(job.state)) {
-        setNotice(`Discovery ${job.state} · ${entity.name} · Job ${job.id}`);
-        await new Promise<void>(resolve => setTimeout(resolve,1000));
-        signal.throwIfAborted();
-        job = await api<Job>(`discoveries/${encodeURIComponent(job.id)}`,signal);
-      }
-      if (job.state === "failed") throw new Error(`Discovery failed: ${message(job.failure)}`);
-      if (!["complete","partial"].includes(job.state) || !job.run_id) throw new Error(`Discovery returned ${job.state} without a published snapshot.`);
-      show({...entity,run_id:job.run_id});
+      await task(signal);
     } catch (e) {
       if (!signal.aborted) {setError(message(e)); setNotice("");}
     } finally {
       if (operation.current === controller) {operation.current = null; setBusy(false);}
     }
   }
+  async function track(entity: Entity, signal: AbortSignal): Promise<string> {
+    setNotice(`Submitting discovery for ${entity.name}…`);
+    let job = await api<Job>("discoveries",signal,entity);
+    while (["queued","running"].includes(job.state)) {
+      setNotice(`Discovery ${job.state} · ${entity.name} · Job ${job.id}`);
+      await new Promise<void>(resolve => setTimeout(resolve,1000));
+      signal.throwIfAborted();
+      job = await api<Job>(`discoveries/${encodeURIComponent(job.id)}`,signal);
+    }
+    if (job.state === "failed") throw new Error(`Discovery failed: ${message(job.failure)}`);
+    if (!["complete","partial"].includes(job.state) || !job.run_id) throw new Error(`Discovery returned ${job.state} without a published snapshot.`);
+    return job.run_id;
+  }
+  const perform = (entity: Entity) => run(async signal => show({...entity,run_id:await track(entity,signal)}));
+  const open = (q: string) => run(async signal => {
+    setNotice(`Looking up stored observations of ${q}…`);
+    const {items} = await api<{items: Entity[]}>(path("search",{q}),signal);
+    const exact = items.filter(e => sameName(e.name,q));
+    const stored = exact.find(e => e.kind === "zone") ?? exact[0];
+    if (stored) {show(stored,true); return;}
+    const zone = await track({kind:"zone",name:q},signal);
+    const found = await api<Detail>(path("zones",{name:q,run_id:zone}),signal);
+    if (found.apex !== "below_apex") {show({kind:"zone",name:q,run_id:zone},true); return;}
+    setNotice(`${q} is not a zone apex; discovering it as a nameserver…`);
+    show({kind:"nameserver",name:q,run_id:await track({kind:"nameserver",name:q},signal)},true);
+  });
   const matches = search?.data?.items;
   const signedIn = () => {setSigningIn(false); refreshMe();};
-  return <><header><div className="mast"><a className="home" href="#"><span className="mark" aria-hidden="true">◎</span> DNS Observatory <span className="divider">/</span><span className="section-name">Explorer</span></a>
+  const lookupPage = current?.view === "lookup";
+  return <><header><div className="mast"><a className="home" href="#"><span className="mark" aria-hidden="true">◎</span> DNS Observatory <span className="divider">/</span><span className="section-name">{lookupPage ? "DNS lookup" : "Explorer"}</span></a>
+    <nav className="sections" aria-label="Sections"><a href="#" aria-current={!lookupPage && !current ? "page" : undefined}>Explorer</a>
+      <a href="#view=lookup" aria-current={lookupPage ? "page" : undefined}>DNS lookup</a></nav>
     <AccountMenu me={me} managed={current?.view === "managed"} signIn={() => setSigningIn(true)} signedOut={() => {refreshMe(); if (current?.view === "managed") location.hash = "";}}/></div></header>
-    <main><div className="eyebrow">Public observations</div><h1>DNS explorer</h1>
+    <main>{signingIn && !me?.user && lookupPage ? <section className="snapshot"><SignIn onDone={signedIn}/><button onClick={() => setSigningIn(false)}>Cancel</button></section> :
+      lookupPage ? <LookupView id={current.id}/> : <><div className="eyebrow">Public observations</div><h1>DNS explorer</h1>
       <p className="intro">Follow a delegation, inspect a nameserver, or revisit an earlier observation.</p>
       <section className="searchbox"><form role="search" onSubmit={e => {e.preventDefault(); if(name) void lookup(name);}}>
         <label className="query">DNS name<input type="search" value={query} required maxLength={255} spellCheck={false} autoComplete="off" placeholder="example.org. or ns1.example.org."
@@ -184,7 +219,8 @@ function App() {
         <section className="welcome"><span className="eyebrow">Observation guide</span><h2>Start with a DNS name</h2>
           <div className="guides"><div><h3>01 / Zones</h3><p>Inspect recorded referrals, parent and child NS listings, glue, and validation checks.</p></div>
           <div><h3>02 / Nameservers</h3><p>Resolve a hostname directly, even when it does not appear in a zone’s NS listings.</p></div>
-          <div><h3>03 / Snapshots</h3><p>Rediscover to collect a fresh observation, or open a previous run from history.</p></div></div></section>}
-    </main></>;
+          <div><h3>03 / Snapshots</h3><p>Rediscover to collect a fresh observation, or open a previous run from history.</p></div></div>
+          <p className="hint">Need raw answers? Use <a href="#view=lookup">DNS lookup</a> to query resolvers or nameservers directly, in bulk.</p></section>}
+    </>}</main></>;
 }
 createRoot(document.getElementById("root")!).render(<App/>);

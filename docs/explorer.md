@@ -2,7 +2,8 @@
 
 The explorer is separate from the administration console and Grafana. It starts
 with the default Compose stack, needs no visitor account for searching, and listens on
-**http://127.0.0.1:8081/**. Optional explorer accounts add
+**http://127.0.0.1:8081/**. [DNS lookup](#dns-lookup) queries resolvers or
+nameservers directly, in bulk. Optional explorer accounts add
 [managed zones](#accounts-and-managed-zones) for organizations.
 The [interactive API reference](http://127.0.0.1:8081/api/docs) is served by
 the same FastAPI process under `/api/`; the discovery worker is a separate
@@ -316,6 +317,94 @@ cryptographically. The DNSSEC tab de-duplicates these signatures into a
 record for each. Snapshots taken before this field existed say the details
 were not recorded.
 
+## DNS lookup
+
+**DNS lookup** in the header (`#view=lookup`) sends live queries and shows the
+raw answers, like `dig`, for one name or many at once. It needs no account.
+
+1. **Host:** type one DNS name or IP address and press **Look up** or Enter.
+   Turn on **Multiline** to paste one name per line or upload a `.txt` or
+   `.csv` file (only the first CSV column is used). There is no line limit.
+   **Clean up list** strips URLs, ports, e-mail users, `*.` prefixes, comments
+   and duplicates. Turning off **Multiline** submits only the first line and
+   keeps the rest of your draft. An IP address becomes a PTR lookup of its
+   reverse name.
+2. The **RR type**, **Nameservers**, and **Class** selectors sit on one line
+   below the Host search.
+3. **RR type:** open the dropdown to select one or more of the 37 record
+   types, including `ANY`, `AXFR`, DNSSEC and service records. `A` is
+   preselected in a new draft.
+   **Class CH** asks a server about itself (`version.bind`, `hostname.bind`)
+   and allows only TXT with a resolver or custom nameservers.
+4. **Nameservers:** open the dropdown to select any combination of the
+   sources below. New drafts start with Quad9 (`9.9.9.9`) if enabled;
+   otherwise the first enabled resolver is used. **Use default nameserver**
+   resets the selection. Answers from different servers are shown together
+   for comparison.
+
+   | Source | Asks |
+   |------|------|
+   | Public resolvers | Pick individual resolvers or use **Select all public resolvers**. |
+   | Authoritative | Every nameserver of the name's zone, found by a fresh walk from the root for each name. |
+   | Parent zone | The parent zone's nameservers, which serve the delegation NS, DS and glue. |
+   | Custom nameservers | Up to 64 public IP addresses or host names that you enter. |
+
+5. **Query options:** Select the **?** next to any setting for a short
+   explanation, even when the setting is disabled. Press Escape or click
+   outside to close the help. Options include RD, CD and AD flags; EDNS with
+   DNSSEC OK, NSID, cookie, client subnet and buffer size; TCP only; timeout (1–10 s) and retries
+   (0–3); IPv4, IPv6 or both; **Show trace** lists every step of the walk from
+   the root (authoritative and parent sources); **First server only** asks
+   the first server in each selected source;
+   **Every address** asks each IPv4 and IPv6 address of a server instead of
+   the first usable one. A truncated UDP answer is retried over TCP.
+
+**Look up** (or Ctrl+Enter) queues the request and opens its result at a
+shareable link (`#view=lookup&id=…`). Invalid lines (bad syntax, private
+addresses, special-use names such as `.example` or `.local`) are listed with
+their line number and reason; the rest still run, and **Remove listed lines
+from the form** deletes them from the box. A request with no valid line
+returns `422`. An identical request that is still running is joined instead
+of being sent again.
+
+The result shows progress and refreshes every second until it finishes:
+
+- **Messages** shows one dig-style block per server, grouped by name and type,
+  with status, flags, transport, time, size, EDNS details and the ANSWER,
+  AUTHORITY and ADDITIONAL sections. With several servers, each group says
+  whether all returned the same answer or how many different answers came back.
+  The first 100 records of a message are shown; the rest load 5,000 at a time.
+- **Table** shows one row per server with the first answer records.
+- Filter by text, outcome (also by clicking an outcome count), **Only answers
+  that differ between servers** and **Trace steps**. The chosen view is
+  remembered in the browser.
+- Each name links to [zone or nameserver discovery](#views) (`#q=name`
+  discovers it as a zone and, below an apex, as a nameserver); NS and SOA
+  targets and server host names open nameserver discovery. **+** adds a name
+  to the lookup form.
+- **CSV** and **JSON** export every message and record, streamed from the
+  database. CSV cells starting with `=`, `+`, `-`, `@` or a control character
+  are prefixed with `'` so spreadsheets do not run them as formulas.
+- **Cancel** stops a lookup; only the client that submitted it may cancel
+  (others get `403`). A queued lookup stops at once; a running one within
+  about a second. Results collected
+  so far are kept and the state becomes `partial`; questions that were never
+  sent are not counted as done.
+- **Edit as new lookup** copies the request, including every name, back into
+  the form.
+
+Finished lookups are deleted 30 days after they last changed; the link then
+returns `404`. Anyone with the link can read them. AXFR answers are stored in
+full; most servers refuse transfers.
+
+The same API is available under `/api/v1/lookup/options`, `POST /api/v1/lookups`
+(with the `X-GDO-CSRF: 1` header) and `/api/v1/lookups/{id}`, `/results`,
+`/export?format=csv|json` and `/cancel`; see the
+[API reference](http://127.0.0.1:8081/api/docs).
+To combine sources in one API request, set `servers.mode` to `selected` and
+provide `resolver_ids`, `authoritative`, `parent`, or `custom` as needed.
+Existing single-mode requests and their saved results remain supported.
+
 ## Accounts and managed zones
 
 Searching and discovery stay anonymous. Anyone can create a local explorer
@@ -467,7 +556,11 @@ docker compose -p gdo-mvp exec -it explorer \
   python -m apps.explorer_api.accounts reset-password user@example.org
 ```
 
-Upgrading applies migrations `0019_explorer_accounts.sql` and `0020_explorer_bulk_discovery.sql`; rerun explorer provisioning afterwards so the API role may call `enqueue_managed`. The worker scores
+Upgrading applies migrations `0019_explorer_accounts.sql` and `0020_explorer_bulk_discovery.sql`; rerun explorer provisioning afterwards so the API role may call `enqueue_managed`.
+`0021_explorer_lookup.sql` adds DNS lookups and the public resolver list; the
+`migrate` service provisions the explorer roles again when
+`GDO_EXPLORER_DB_PASSWORD` is set, so run it and then restart `explorer` and
+`explorer-worker`. The worker scores
 new runs as they finish and backfills older stored runs in the background; to
 do it immediately run
 `python -m apps.explorer_api.worker --backfill` in the `explorer-worker`
@@ -481,7 +574,23 @@ to raw wire captures, policy results or admin routes is granted. New explorer
 runs use a separate durable PostgreSQL queue and do not create inventory,
 recurring probes, sweeps, transfers or rate experiments. The HTTP role may
 submit a bounded job but cannot modify published observations or choose a
-destination port, probe type or arbitrary IP.
+destination port or probe type; only DNS lookups accept destination addresses,
+and only public unicast ones.
+
+DNS lookups run in their own worker lane, so neither they nor discoveries can
+starve the other: up to `EXPLORER_LOOKUP_SLOTS` (default 4) lookups at once,
+each with up to `EXPLORER_LOOKUP_CONCURRENCY` (default 64) queries in flight
+and at most 16 parallel root walks. Lookups are not limited per client and do
+not count towards the discovery admission limit or queue cap; a bulk request
+may hold any number of names. Only the worker sends packets, always to port
+53: resolver addresses come from the admin-managed list (public unicast
+addresses only, see [Admin console](admin.md#public-resolvers)), custom
+addresses must be public unicast, and custom host names and authoritative or
+parent servers are resolved by discovery's iterative walk from the root (NS,
+SOA, A and AAAA only, without recursion), not by libunbound. Every destination
+is screened again right before each send; a private or reserved address is
+recorded as `unsafe_destination` and not queried. Lookup answers are never
+cached or reused. AXFR is streamed to the database over TCP and stored in full.
 
 The worker runs up to `EXPLORER_WORKER_SLOTS` (default 8) discoveries at once
 and is woken by a PostgreSQL `NOTIFY` when a job is queued, with a 5-second
