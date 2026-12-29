@@ -1,13 +1,16 @@
-import {useState} from "react";
+import {useEffect, useRef, useState} from "react";
 import {sameName, type Check, type Detail, type Entity, type Evidence, type Rrsig} from "./api";
 import {canon, flagText, ms, rcodeText, samplesFor, serverReport, stats, zoneReport} from "./analysis";
 import {DelegationGraph} from "./DelegationGraph";
 import {Findings, Grid, matches, Nsid} from "./ui";
+import {isRelationshipRole, nameserverRelationshipHref, RELATIONSHIP_ROLES, type RelationshipFocus} from "./relationshipLink";
+import {NetworkLink} from "./NetworkLink";
 
 type Open = (e: Entity) => void;
-function Node({name, kind, open}: {name: string; kind: Entity["kind"] | "address"; open: Open}) {
+function Node({name, kind, open, href}: {name: string; kind: Entity["kind"] | "address"; open: Open; href?: string}) {
   const label = <><small>{kind}</small><strong>{name}</strong></>;
   return kind === "address" ? <span className="node address">{label}</span> :
+    href ? <a className={`node ${kind}`} href={href}>{label}</a> :
     <button className={`node ${kind}`} onClick={() => open({kind, name})}>{label}</button>;
 }
 function Edge({label}: {label: string}) {
@@ -20,37 +23,63 @@ function RecordTable({records}: {records: Evidence[]}) {
 }
 const flagCell = (flags?: number | null) => flags == null ? null : `${flagText(flags)} (0x${flags.toString(16).padStart(4, "0")})`;
 
-function RelationshipList({data, open}: {data: Detail; open: Open}) {
+function RelationshipList({data, open, focus}: {data: Detail; open: Open; focus?: RelationshipFocus}) {
   const [filter, setFilter] = useState("");
+  const [unscoped, setUnscoped] = useState(false);
+  const target = useRef<HTMLDivElement>(null);
+  const scoped = focus && !unscoped;
+  const host = data.snapshot.entity.name;
+  useEffect(() => {
+    if (!focus || !target.current) return;
+    const entry = target.current.querySelector<HTMLElement>(".relationship-match") ?? target.current;
+    entry.focus({preventScroll: true});
+    entry.scrollIntoView({block: "nearest"});
+  }, [focus]);
   const groups = new Map<string, Evidence[]>();
+  const matchKeys = new Set<string>();
   for (const r of data.result.records) {
-    if (!["parent_ns", "child_ns", "glue", "resolved"].includes(r.role)) continue;
-    if (!matches(filter, r.role, r.zone, r.parent_zone, r.owner, r.value)) continue;
-    const key = JSON.stringify([r.role, r.zone, r.parent_zone, r.owner, r.value]);
+    if (!isRelationshipRole(r.role)) continue;
+    const ns = r.role === "parent_ns" || r.role === "child_ns";
+    const key = JSON.stringify([r.role, canon(r.zone), r.parent_zone && canon(r.parent_zone),
+      canon(r.owner), ns ? canon(r.value) : r.value]);
+    if (scoped) {
+      if (!sameName(host, ns ? r.value : r.owner) || (focus.zone && !sameName(focus.zone, r.zone)) ||
+        (focus.role && focus.role !== r.role)) continue;
+      matchKeys.add(key);
+    }
+    if (!matches(filter, r.role, RELATIONSHIP_ROLES[r.role], r.zone, r.parent_zone, r.owner, r.value)) continue;
     const group = groups.get(key);
     if (group) group.push(r); else groups.set(key, [r]);
   }
-  return <><div className="panel-title"><p>Each path comes from a recorded relationship. Missing hops are not filled in.</p>
+  return <div ref={target} tabIndex={-1}><div className="panel-title"><p>Each path comes from a recorded relationship. Missing hops are not filled in.</p>
     <label>Search relationships<input type="search" value={filter} placeholder="Relationship, name or address"
       onChange={e => setFilter(e.target.value)}/></label></div>
+    {scoped && <div className="panel-title"><p>Showing relationships for <strong>{host}</strong>
+      {focus.zone && <> in <strong>{focus.zone}</strong></>}
+      {focus.role && <> ({RELATIONSHIP_ROLES[focus.role]})</>}.</p>
+      <button type="button" onClick={() => {target.current?.focus(); setUnscoped(true); setFilter("");}}>Show all relationships</button></div>}
     <p className="filter-status" role="status">Showing {groups.size} relationships.</p>
     <div className="graph">{[...groups].map(([key, records]) => {
       const r = records[0], ns = r.role === "parent_ns" || r.role === "child_ns";
-      return <article className="path" key={key}><div className="nodes">
+      const link = (name: string) => data.snapshot.entity.kind === "nameserver" && sameName(host, name) ? undefined :
+        nameserverRelationshipHref(name, {zone: r.zone, role: isRelationshipRole(r.role) ? r.role : undefined}, data.snapshot.run_id);
+      return <article className={scoped ? "path relationship-match" : "path"} key={key} tabIndex={scoped ? -1 : undefined}><div className="nodes">
         {r.role === "parent_ns" && r.parent_zone && <><Node kind="zone" name={r.parent_zone} open={open}/><Edge label="refers to"/></>}
         {r.role === "glue" && r.parent_zone && <><Node kind="zone" name={r.parent_zone} open={open}/><Edge label="supplies glue for"/></>}
-        <Node kind={ns ? "zone" : "nameserver"} name={ns ? r.zone : r.owner} open={open}/>
-        <Edge label={{parent_ns: "parent lists", child_ns: "child lists", glue: "glue address", resolved: "resolved address"}[r.role] ?? r.role}/>
-        <Node kind={ns ? "nameserver" : "address"} name={r.value} open={open}/></div>
+        <Node kind={ns ? "zone" : "nameserver"} name={ns ? r.zone : r.owner} open={open} href={ns ? undefined : link(r.owner)}/>
+        <Edge label={isRelationshipRole(r.role) ? RELATIONSHIP_ROLES[r.role] : r.role}/>
+        <Node kind={ns ? "nameserver" : "address"} name={r.value} open={open} href={ns ? link(r.value) : undefined}/></div>
+        {ns && <NetworkLink entity={{kind: "nameserver", name: r.value}} zone={r.zone} label="Open in network"/>}
         <details><summary>{records.length} supporting {records.length === 1 ? "record" : "records"}</summary><RecordTable records={records}/></details></article>;
-    })}{!groups.size && <p className="empty">No matching relationships were recorded.</p>}</div></>;
+    })}{!groups.size && <p className="empty">{scoped && !matchKeys.size ?
+      "This snapshot has no recorded relationship matching the link." : "No matching relationships were recorded."}</p>}</div></div>;
 }
 
-export function GraphTab({data, open}: {data: Detail; open: Open}) {
-  const count = data.result.records.filter(r => ["parent_ns", "child_ns", "glue", "resolved"].includes(r.role)).length;
+export function GraphTab({data, open, focus}: {data: Detail; open: Open; focus?: RelationshipFocus}) {
+  const count = data.result.records.filter(r => isRelationshipRole(r.role)).length;
   return <><DelegationGraph data={data} open={open}/>
-    <details className="relationships"><summary>Relationship list · {count} recorded {count === 1 ? "relationship" : "relationships"}</summary>
-      <RelationshipList data={data} open={open}/></details></>;
+    <details className="relationships" open={focus ? true : undefined}><summary>Relationship list · {count} recorded {count === 1 ? "record" : "records"}</summary>
+      <RelationshipList data={data} open={open} focus={focus}/></details></>;
 }
 
 const ALGORITHMS: Record<number, string> = {5: "RSASHA1", 7: "RSASHA1-NSEC3-SHA1", 8: "RSASHA256", 10: "RSASHA512",
@@ -144,7 +173,7 @@ export function Observations({data}: {data: Detail}) {
 }
 
 /** Per-nameserver detail for a zone: listings, addresses, direct SOA checks and findings. */
-export function ZoneServers({data, zone, open}: {data: Detail; zone: string; open: Open}) {
+export function ZoneServers({data, zone}: {data: Detail; zone: string}) {
   const report = zoneReport(data, zone);
   const addresses = report.servers.reduce((n, s) => n + s.addresses.length, 0);
   // Direct conformance SOA probe, for addresses the trace did not sample.
@@ -162,7 +191,9 @@ export function ZoneServers({data, zone, open}: {data: Detail; zone: string; ope
     <Findings items={report.findings}/>
     {!report.servers.length && <p className="empty">No NS listings were observed for this zone.</p>}
     <div className="servers">{report.servers.map(s => <article key={s.host} className={`server h-${s.health}`} aria-label={`Nameserver ${s.host}`}>
-      <header><button className="link server-name" onClick={() => open({kind: "nameserver", name: s.host})}>{s.host}</button>
+      <header><a className="link server-name" href={nameserverRelationshipHref(s.host,
+        {zone, role: s.parent === s.child ? undefined : s.parent ? "parent_ns" : "child_ns"}, data.snapshot.run_id)}>{s.host}</a>
+        <NetworkLink entity={{kind: "nameserver", name: s.host}} zone={zone}/>
         <span className="chips">{s.parent && <span className="chip">parent</span>}{s.child && <span className="chip">child</span>}
           <span className={`chip health h-${s.health}`}>{{ok: "healthy", info: "info", warn: "warning", error: "failed", none: "not checked"}[s.health]}</span>
           {s.timing && <span className="chip">median {ms(s.timing.median)}</span>}</span></header>
@@ -184,7 +215,8 @@ export function ServerView({tab, data, open}: {tab: string; data: Detail; open: 
   const direct = samplesFor(data, host);
   if (tab === "Zones") return <><h3>Observed zone listings</h3><p>These observations are not an inventory of every zone this server serves.</p>
     <Grid id="server-zones" headers={["Zone", "Nameserver", "Source"]} rows={data.zones.filter(z => sameName(z.nameserver, host)).map(z => [
-      <button className="link" onClick={() => open({kind: "zone", name: z.zone})}>{z.zone}</button>, z.nameserver, z.source])}
+      <><button className="link" onClick={() => open({kind: "zone", name: z.zone})}>{z.zone}</button>
+        <NetworkLink entity={{kind: "zone", name: z.zone}}/></>, z.nameserver, z.source])}
       empty="No zone listings were reported for this host."/></>;
   if (tab === "Addresses") {
     const records = data.result.records.filter(r => sameName(host, r.owner) && ["A", "AAAA"].includes(r.rrtype));

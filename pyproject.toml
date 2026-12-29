@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "global-dns-observatory"
-version = "0.1.0"
+version = "0.1.1"
 description = "Provenance-aware inventory of public DNS zones and nameservers"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -34,6 +34,7 @@ observatory = "apps.cli.main:main"
 observatory-scheduler = "apps.scheduler.main:main"
 observatory-worker = "apps.worker.main:main"
 observatory-ingestion = "apps.ingestion.main:main"
+observatory-discovery = "apps.discovery.main:main"
 
 [tool.setuptools]
 package-dir = {"" = "src", "apps" = "apps"}
@@ -41,6 +42,7 @@ packages = [
   "apps",
   "apps.admin_api",
   "apps.cli",
+  "apps.discovery",
   "apps.explorer_api",
   "apps.scheduler",
   "apps.worker",

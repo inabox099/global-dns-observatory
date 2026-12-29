@@ -203,9 +203,24 @@ manual request is queued or running. After it finishes you can request a fresh r
 Intervals are fixed durations of **1 through 525,600 minutes** (365 days), not
 cron expressions. Next-due times are UTC. A new enabled rule starts one period
 in the future. Intervals describe desired cadence, not guaranteed throughput:
-the existing worker, queue and daily attempt limits still apply. Missed periods
+the worker concurrency (`GDO_WORKER_CONCURRENCY`) and queue still apply. Missed periods
 are not replayed. A recurring pause stops new recurring submissions, not tasks
 already admitted, manual work or the IANA sweep.
+
+## Root and TLD referral cache
+
+**Root and TLD referral cache** sets how long trace walks (core worker and
+Explorer) may reuse root referrals, and TLD referrals while resolving
+nameserver addresses, instead of re-querying them:
+
+- `-1`: entries never expire. They are replaced only when their servers stop answering.
+- `0`: no caching. Every walk starts live at the root.
+- `1` to `31536000`: entries last for the record TTL or this many seconds, whichever is shorter.
+
+The default is `3600`. The traced zone's own delegation and glue are always
+queried live. Each save is revision-checked like other edits. New trace tasks
+carry the value from the moment they are granted, and Explorer applies it
+within a minute. Changing the value empties the cache.
 
 ## Public resolvers
 
@@ -214,8 +229,8 @@ already admitted, manual work or the IANA sweep.
 `0021_explorer_lookup.sql` seeds Google, Cloudflare, Quad9, OpenDNS, AdGuard,
 DNS.SB, Yandex and Comodo. Each resolver has an id (1–32 lowercase letters,
 digits or hyphens, fixed once created), a label, 1–16 addresses and an order
-number; the list is sorted by order, then id. Only public unicast IPv4 and
-IPv6 addresses are accepted, and duplicates are dropped. Lookups always use
+number; the list is sorted by order, then id. Any unicast IPv4 or IPv6
+address is accepted (private ranges included; multicast and unspecified are not), and duplicates are dropped. Lookups always use
 port 53.
 
 Disabled resolvers stay in the list but are hidden from the Explorer and not

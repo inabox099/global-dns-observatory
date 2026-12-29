@@ -89,7 +89,10 @@ class Task(Model):
     policy_scope: PolicyScope | None = None
     profile_version: Literal[1] = 1
     expires_at: AwareDatetime
-    max_attempts: int = Field(default=128, ge=1, le=4096)
+    # None: no attempt cap (DNS traces); policy probes carry their reservation.
+    max_attempts: int | None = Field(default=None, ge=1, le=4096)
+    # Root/TLD referral cache lifetime set by the operator: -1 never expires, 0 or absent disables it.
+    referral_cache_seconds: int | None = Field(default=None, ge=-1)
     site_id: UUID = UUID("00000000-0000-0000-0000-000000000002")
     region: Literal["local"] = "local"
 
@@ -182,7 +185,7 @@ class TraceResult(Model):
     completeness: Literal["complete", "partial"]
     reason: str
     records: list[Record]
-    attempt_count: int = Field(ge=0, le=128)
+    attempt_count: int = Field(ge=0)
     scope_complete: list[str]
     started_at: AwareDatetime
     finished_at: AwareDatetime

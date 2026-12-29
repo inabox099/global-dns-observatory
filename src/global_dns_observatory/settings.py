@@ -17,6 +17,14 @@ def rabbitmq_url() -> str:
     return f"amqp://{user}:{password}@{host}:5672/"
 
 
+def worker_concurrency() -> int:
+    """Executions the scheduler may grant at once; the worker runs the same number in parallel."""
+    value = int(os.environ.get("GDO_WORKER_CONCURRENCY", "16"))
+    if value < 1:
+        raise ValueError("GDO_WORKER_CONCURRENCY must be at least 1")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     postgres_dsn: str

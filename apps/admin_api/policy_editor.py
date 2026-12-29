@@ -22,7 +22,7 @@ from global_dns_observatory.probes.policy_config import (
 from global_dns_observatory.probes.rate_limit.collector import plan_budget, plan_seconds
 from global_dns_observatory.probes.registry import PROTOCOL_PROBE_TYPES, is_protocol_probe
 from global_dns_observatory.storage.postgres.admin import Conflict, NotFound
-from global_dns_observatory.sweep.targets import PRIMARY_TARGET, SWEEP_LABEL, is_allowed_target
+from global_dns_observatory.sweep.targets import PRIMARY_TARGET, is_allowed_target
 
 HISTORY = ".history"
 AUDIT = "audit.jsonl"
@@ -104,7 +104,7 @@ def validate(raw: object, current: PolicyState) -> tuple[PolicyDocument, PolicyC
         if is_protocol_probe(entry.probe_type) and grant_key(entry) not in existing:
             errors.append(f"{where}: {entry.probe_type} is a DNS protocol check and needs no authorization")
         if not is_allowed_target(entry.zone, PRIMARY_TARGET):
-            errors.append(f"{where}: only {PRIMARY_TARGET} and {SWEEP_LABEL}.<tld>. zones can be authorized")
+            errors.append(f"{where}: only public DNS zones can be authorized")
         try:
             check_endpoint(entry.endpoint)
         except ValueError as exc:

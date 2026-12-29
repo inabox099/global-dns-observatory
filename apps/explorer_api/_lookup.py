@@ -42,7 +42,29 @@ def _answers(packet: bytes | None, owner: str, typ: rt.RdataType):
         if rrset.rdtype == rt.CNAME and rrset.name == name:
             cname = next(r.target.to_text() for r in rrset)
     values = [r for rrset in msg.answer if rrset.rdtype == typ for r in rrset]
-    return {"rcode": int(msg.rcode()), "cname": cname}, values
+    meta = {"rcode": int(msg.rcode()), "cname": cname}
+    if typ == rt.AAAA:
+        meta["terminal_aaaa"] = _terminal_aaaa(msg, name)
+    return meta, values
+
+
+def _terminal_aaaa(msg: dns.message.Message, name: dns.name.Name) -> str:
+    if msg.rcode() not in (dns.rcode.NOERROR, dns.rcode.NXDOMAIN) or msg.flags & dns.flags.TC:
+        return "unknown"
+    aliases = {rr.name: rr[0].target for rr in msg.answer if rr.rdtype == rt.CNAME and len(rr) == 1}
+    seen = set()
+    while name in aliases:
+        if name in seen:
+            return "unknown"
+        seen.add(name)
+        name = aliases[name]
+    if msg.rcode() == dns.rcode.NOERROR and any(rr.name == name and rr.rdtype == rt.AAAA and rr
+                                               for rr in msg.answer):
+        return "present"
+    # A relevant authority SOA distinguishes a terminal negative response from an unfinished alias.
+    if any(rr.rdtype == rt.SOA and name.is_subdomain(rr.name) for rr in msg.authority):
+        return "absent"
+    return "unknown"
 
 
 def drain(ctx, ids: list[int], done: dict, deadline: float) -> None:
@@ -80,6 +102,8 @@ def lookup(ctx, hosts: list[str], addresses: list[str], budget: float = _BUDGET)
             entry["rcode"][key] = meta["rcode"] if meta else None
             entry[key] = sorted({r.address for r in values})[:16]
             entry["cname"] = entry["cname"] or (meta or {}).get("cname")
+            if typ == rt.AAAA:
+                entry["terminal_aaaa"] = meta["terminal_aaaa"] if meta else "unknown"
         out_hosts[host] = entry
     ptr, asn = {}, {}
     for ip in addresses:

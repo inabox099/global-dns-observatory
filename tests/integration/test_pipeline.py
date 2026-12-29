@@ -367,7 +367,7 @@ class PipelineTests(unittest.TestCase):
         self.assertNotEqual(first, middle)
         self.assertNotIn(self.inventory(), {first, middle})
         with self.assertRaises(ValueError):
-            self.inventory([{"zone": "other."}])
+            self.inventory([{"zone": "printer_1.local."}])
         with db.connect(self.dsn) as conn:
             self.assertEqual(conn.execute("SELECT expected_ns FROM observatory.manual_entry").fetchone()["expected_ns"], None)
             self.assertEqual(conn.execute("SELECT count(*) n FROM observatory.source_revision").fetchone()["n"], 3)
@@ -423,27 +423,33 @@ class PipelineTests(unittest.TestCase):
         db.schedule(self.dsn)
         self.assertEqual(db.status(self.dsn, task.task_id)["state"], "dispatched")
         with db.connect(self.dsn) as conn:
-            self.assertEqual(conn.execute("SELECT sum(allowance) n FROM observatory.probe_execution").fetchone()["n"], 256)
+            self.assertEqual(conn.execute("SELECT count(*) n FROM observatory.probe_execution WHERE allowance IS NULL"
+                                          ).fetchone()["n"], 2)
             conn.execute("UPDATE observatory.probe_execution SET expires_at=now()-interval '1 second'")
         db.schedule(self.dsn)
         self.assertEqual(db.status(self.dsn, task.task_id)["state"], "expired")
 
-    def test_outstanding_limit_and_conservative_daily_reservations(self):
+    def test_no_outstanding_or_daily_limit_and_concurrent_grants(self):
         task = self.grant()
         with db.connect(self.dsn) as conn:
             conn.execute("UPDATE observatory.probe_task SET state='complete'")
             conn.execute("UPDATE observatory.probe_execution SET state='finished'")
-            for _ in range(77):
+            for _ in range(200):
                 conn.execute("INSERT INTO observatory.probe_execution(execution_id,task_id,worker_startup,"
                              "expires_at,allowance,state) VALUES(%s,%s,%s,now(),128,'expired')",
                              (uuid4(), task.task_id, task.worker_startup))
-        queued = db.submit(self.dsn, "fixture.", "budget-limited")
-        db.schedule(self.dsn)
-        self.assertEqual(db.status(self.dsn, queued)["error"], "daily_budget_deferred")
-        for i in range(99):
-            db.submit(self.dsn, "fixture.", f"queue-{i}")
-        with self.assertRaisesRegex(ValueError, "Outstanding task limit"):
-            db.submit(self.dsn, "fixture.", "over-limit")
+        queued = [db.submit(self.dsn, "fixture.", f"queue-{i}") for i in range(150)]
+
+        def dispatched_after(concurrency):
+            db.heartbeat(self.dsn, task.worker_startup, now())
+            db.schedule(self.dsn, concurrency)
+            with db.connect(self.dsn) as conn:
+                return conn.execute("SELECT count(*) AS n FROM observatory.probe_task "
+                                    "WHERE state='dispatched' AND task_id=ANY(%s)", (queued,)).fetchone()["n"]
+
+        self.assertEqual(dispatched_after(4), 4)
+        self.assertEqual(dispatched_after(4), 4)
+        self.assertEqual(dispatched_after(6), 6)
         with self.assertRaisesRegex(ValueError, "Stale"):
             db.heartbeat(self.dsn, uuid4(), now() - timedelta(seconds=30))
 
@@ -525,7 +531,7 @@ class PipelineTests(unittest.TestCase):
     def test_sweep_registers_every_zone_and_feeds_a_bounded_idempotent_window(self):
         sweep_db.store_tld_list(self.dsn, self.tld_list())
         with self.assertRaisesRegex(ValueError, "allowance"):
-            sweep_db.start_sweep(self.dsn, trace_allowance=7)
+            sweep_db.start_sweep(self.dsn, trace_allowance=0)
         sweep_id = sweep_db.start_sweep(self.dsn, window_size=2)
         with self.assertRaisesRegex(ValueError, "already active"):
             sweep_db.start_sweep(self.dsn)
@@ -591,7 +597,7 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(self.allowances(), [1, 1])
         with db.connect(self.dsn) as conn:
             self.assertEqual(conn.execute("SELECT charged,daily_limit FROM observatory.attempt_budget_daily").fetchall(),
-                             [{"charged": 2, "daily_limit": db.DAILY_ATTEMPT_BUDGET}])
+                             [{"charged": 2, "daily_limit": None}])
         report = sweep_db.sweep_report(self.dsn)
         self.assertEqual([(z["zone"], z["registrar_name"], z["registrar_iana_id"]) for z in report["zones"]],
                          [(AAA, "Example Registrar", "42")])
@@ -935,13 +941,17 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual([(row["zone"], row["outcome"], row["rdap_verdict"])
                           for row in shown["Zones that exist or were found in RDAP"]],
                          [(AAA, "nonexistent", "found")])
-        self.assertEqual([(row["charged"], row["daily_limit"])
-                          for row in shown["Daily attempt budget (charged vs limit)"]], [(2, db.DAILY_ATTEMPT_BUDGET)])
+        self.assertEqual([row["charged"] for row in shown["Daily DNS attempts"]], [2])
 
-    def test_inventory_admits_only_the_primary_target_and_sweep_zones(self):
+    def test_inventory_admits_special_use_names_but_not_malformed_ones(self):
         data = {"version": 1, "source": "sweep-test", "entries": [{"zone": sweep_zone("xyz")}]}
         db.apply_inventory(self.dsn, data, PRIMARY_TARGET)
-        for zone in ("unrelated.com.", f"{SWEEP_LABEL}.unrelated.com.", f"not{SWEEP_LABEL}.com."):
+        db.apply_inventory(self.dsn, {**data, "source": "public", "entries": [{"zone": "unrelated.com."}]},
+                           PRIMARY_TARGET)
+        for zone in ("printer.local.", "router.home.arpa.", "10.in-addr.arpa."):
+            db.apply_inventory(self.dsn, {**data, "source": "special-" + zone, "entries": [{"zone": zone}]},
+                               PRIMARY_TARGET)
+        for zone in ("bad..name.", "under_score.net.", "."):
             with self.assertRaises(ValueError):
                 db.apply_inventory(self.dsn, {**data, "source": "bad-" + zone, "entries": [{"zone": zone}]}, PRIMARY_TARGET)
 

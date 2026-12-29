@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from global_dns_observatory.storage.postgres.database import OUTSTANDING_LIMIT, Row, connect, register_entries, required
+from global_dns_observatory.storage.postgres.database import Row, connect, register_entries, required
 from global_dns_observatory.sweep.targets import sweep_zone
 from global_dns_observatory.sweep.tld_list import TldList, fetch_tld_list
 
@@ -59,9 +59,9 @@ def latest_tld_list(dsn: str) -> Row | None:
         ).fetchone()
 
 
-def check_options(trace_allowance: int, window_size: int) -> None:
-    if not 8 <= trace_allowance <= 128:
-        raise ValueError("Sweep trace allowance must be between 8 and 128 attempts")
+def check_options(trace_allowance: int | None, window_size: int) -> None:
+    if trace_allowance is not None and trace_allowance < 1:
+        raise ValueError("Sweep trace allowance must be at least 1 attempt, or omitted for no limit")
     if not 1 <= window_size <= 16:
         raise ValueError("Sweep window must be between 1 and 16 outstanding tasks")
 
@@ -112,7 +112,7 @@ def queue_items(conn: psycopg.Connection[Row], sweep_id: UUID, version_id: int) 
         )
 
 
-def start_sweep(dsn: str, *, list_version_id: int | None = None, trace_allowance: int = 64,
+def start_sweep(dsn: str, *, list_version_id: int | None = None, trace_allowance: int | None = None,
                 window_size: int = 4) -> UUID:
     """Start a sweep now from an already stored list (the latest unless a version is chosen)."""
     check_options(trace_allowance, window_size)
@@ -132,7 +132,7 @@ def start_sweep(dsn: str, *, list_version_id: int | None = None, trace_allowance
         return sweep_id
 
 
-def request_sweep(dsn: str, *, trace_allowance: int = 64, window_size: int = 4) -> UUID:
+def request_sweep(dsn: str, *, trace_allowance: int | None = None, window_size: int = 4) -> UUID:
     """Create the task the scheduler executes: fetch the latest IANA list, store it, then run the sweep."""
     check_options(trace_allowance, window_size)
     with connect(dsn) as conn:
@@ -252,10 +252,7 @@ def feed_sweeps(dsn: str) -> int:
             "SELECT count(*) AS n FROM observatory.sweep_item i JOIN observatory.probe_task t USING(task_id) "
             "WHERE i.sweep_id=%s AND t.state IN ('queued','dispatched','running')", (sweep_id,),
         ).fetchone())["n"]
-        total = required(conn.execute(
-            "SELECT count(*) AS n FROM observatory.probe_task WHERE state IN ('queued','dispatched','running')"
-        ).fetchone())["n"]
-        room = min(sweep["window_size"] - outstanding, OUTSTANDING_LIMIT - total)
+        room = sweep["window_size"] - outstanding
         pending = conn.execute(
             "SELECT zone,probe_type FROM observatory.sweep_item WHERE sweep_id=%s AND task_id IS NULL "
             "ORDER BY ordinal LIMIT %s", (sweep_id, max(room, 0)),

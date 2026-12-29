@@ -19,10 +19,12 @@ TYPES = ("A", "AAAA", "ANY", "AXFR", "CAA", "CDNSKEY", "CDS", "CERT", "CNAME", "
          "HINFO", "HTTPS", "IPSECKEY", "LOC", "MX", "NAPTR", "NS", "NSEC", "NSEC3", "NSEC3PARAM", "OPENPGPKEY",
          "PTR", "RP", "RRSIG", "SMIMEA", "SOA", "SPF", "SRV", "SSHFP", "SVCB", "TLSA", "TXT", "URI", "ZONEMD")
 QUICK_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "SOA", "TXT", "CAA", "DS", "DNSKEY", "SRV", "PTR", "ANY", "AXFR")
-MODES = ("resolver", "all", "authoritative", "parent", "custom", "selected")
+MODES = ("resolver", "all", "iterative", "authoritative", "parent", "custom", "selected")
+# Modes whose servers are found by a live walk from the root.
+WALKED = ("iterative", "authoritative", "parent")
 CUSTOM_LIMIT = 64
 LINE_LIMIT = 1024
-Mode = Literal["resolver", "all", "authoritative", "parent", "custom"]
+Mode = Literal["resolver", "all", "iterative", "authoritative", "parent", "custom"]
 
 
 class ContractError(ValueError):
@@ -66,6 +68,7 @@ class SelectedServers(BaseModel):
     model_config = ConfigDict(extra="forbid")
     mode: Literal["selected"]
     resolver_ids: list[Annotated[str, Field(min_length=1, max_length=32)]] = Field(default_factory=list)
+    iterative: bool = False
     authoritative: bool = False
     parent: bool = False
     custom: list[str] = Field(default_factory=list, max_length=CUSTOM_LIMIT)
@@ -83,7 +86,6 @@ class LookupBody(BaseModel):
 
 _REASONS = {
     "invalid_dns_name": "Not a valid DNS name",
-    "excluded_namespace": "Special-use or private namespace",
 }
 
 
@@ -95,7 +97,7 @@ def parse_name(text: str) -> tuple[str, bool]:
         pass
     else:
         if not public_unicast(text):
-            raise ValueError("Only public unicast IP addresses can be looked up")
+            raise ValueError("Only unicast IP addresses can be looked up")
         return public_name(address.reverse_pointer + ".", service_labels=True), True
     if text == ".":
         return ".", False
@@ -112,7 +114,7 @@ def parse_name(text: str) -> tuple[str, bool]:
 
 
 def server_entry(text: str) -> str:
-    """A custom nameserver: a public unicast address or a public host name (port 53 only)."""
+    """A custom nameserver: a unicast address or a host name (port 53 only)."""
     value = text.strip()
     if not value:
         raise ContractError("Empty nameserver entry")
@@ -122,12 +124,12 @@ def server_entry(text: str) -> str:
         pass
     else:
         if not public_unicast(value):
-            raise ContractError(f"Nameserver {value} is not a public unicast address")
+            raise ContractError(f"Nameserver {value} is not a unicast address")
         return address.compressed
     try:
         host = public_name(value.removesuffix(".").encode("idna").decode("ascii").lower() + ".")
     except (UnicodeError, ValueError) as exc:
-        raise ContractError(f"Nameserver {value!r} is not a public IP address or host name") from exc
+        raise ContractError(f"Nameserver {value!r} is not an IP address or host name") from exc
     if host == ".":
         raise ContractError("The root is not a nameserver host name")
     return host
@@ -141,7 +143,7 @@ def _ecs(value: str | None) -> str | None:
     except ValueError as exc:
         raise ContractError("Client subnet must be an address prefix such as 198.51.100.0/24") from exc
     if not public_unicast(str(network.network_address)):
-        raise ContractError("Client subnet must be a public prefix")
+        raise ContractError("Client subnet must be a unicast prefix")
     return network.compressed
 
 
@@ -160,6 +162,8 @@ def _normalize_servers(servers: Servers | SelectedServers, resolvers: list[dict]
             if len(chosen) != len(ids):
                 raise ContractError("Choose only listed public resolvers; a selected resolver is no longer enabled")
             sources.append({"mode": "resolver", "resolvers": chosen})
+        if servers.iterative:
+            sources.append({"mode": "iterative"})
         if servers.authoritative:
             sources.append({"mode": "authoritative"})
         if servers.parent:
@@ -205,7 +209,7 @@ def normalize(body: LookupBody, resolvers: list[dict]) -> tuple[dict, list[dict]
     if body.qclass == "CH":
         if types != ["TXT"]:
             raise ContractError("Class CH supports TXT queries only")
-        if any(source["mode"] in ("authoritative", "parent") for source in server_sources(servers)):
+        if any(source["mode"] in WALKED for source in server_sources(servers)):
             raise ContractError("Class CH queries need a resolver or custom nameserver")
     options = body.options.model_copy(update={"ecs": _ecs(body.options.ecs)})
     if not options.edns and (options.do or options.nsid or options.cookie or options.ecs):

@@ -136,3 +136,14 @@ export function InitialDiscovery({detail,run,authorize}:{detail:Detail;run:RunIn
     {detail.initial_probes.map(probe=><InitialProbeEditor key={probe.probe_type} probe={probe} detail={detail} run={run} authorize={authorize}/>)}
   </section>
 }
+
+export function ReferralCacheEditor({cfg,save}:{cfg:Config;save:Save}) {
+  const [seconds,setSeconds]=useState(String(cfg.referral_cache_seconds))
+  const current=cfg.referral_cache_seconds
+  return <section><h2>Root and TLD referral cache</h2>
+    <p>Trace walks reuse root referrals, and TLD referrals while resolving nameserver addresses, instead of re-querying them.
+      The traced zone's own delegation is always queried live. Currently: {current===-1?'never expires':current===0?'off':`up to ${current} s (or the record TTL, if shorter)`}.</p>
+    <form onSubmit={e=>{e.preventDefault();void save('/referral-cache','PUT',{revision:cfg.revision,seconds:Number(seconds)})}}>
+      <label>Cache lifetime in seconds (-1 = never expires, 0 = no caching) <input type="number" required min={-1} max={31536000} step={1}
+        value={seconds} onChange={e=>setSeconds(e.target.value)}/></label><button>Save cache lifetime</button></form></section>
+}

@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import accounts, lookups, managed, store
+from . import accounts, analytics, lookups, managed, store
 from .admission import client_key
 from .discovery_policy import public_name
 from .health import zone_health
@@ -306,6 +306,7 @@ def graph(run_id: UUID):
 app.include_router(accounts.router)
 app.include_router(managed.router)
 app.include_router(lookups.router)
+app.include_router(analytics.router)
 
 static = Path(os.environ.get("EXPLORER_STATIC_DIR", "web/explorer/dist"))
 if static.is_dir():

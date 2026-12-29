@@ -8,16 +8,22 @@ nameserver addresses answered authoritatively.
 - **Operator stack:** Run a bounded DNS trace or request a sweep across
   IANA's TLD list with RDAP enrichment. Review current inventory and run
   history in Grafana.
-- **Explorer:** Search for public zones and nameservers without
-  adding them to the operator inventory, and run bulk DNS lookups against
-  public resolvers or nameservers.
+- **Explorer:** Search for public zones and nameservers, and run bulk DNS
+  lookups against public resolvers or nameservers. Zones they reveal feed
+  response discovery.
+- **Response discovery:** Zones proven by stored observatory and Explorer
+  responses that are not yet known are inventoried automatically, with no
+  approval step, and re-traced daily ([details](docs/discovery.md#response-apex-discovery-response_apex-version-1)).
 - **Admin console:** Manage inventory, zone groups, recurring
   probe schedules, and the public resolvers offered for lookups.
 
-The base stack does not initiate DNS probes on startup or enable recurring
-schedules. The operator CLI ships with a fixed primary target (`example.com.`)
-and sweep label (`example`), defined in [targets.py](src/global_dns_observatory/sweep/targets.py).
-The explorer has a separate discovery workflow and is not limited to those names.
+The base stack does not initiate DNS probes on startup. Once traces or lookups
+run, response discovery inventories the zones they reveal and schedules daily
+re-traces. The operator CLI accepts any well-formed DNS name except the root,
+special-use and private names (for example `localhost.`, `*.local.`, `home.arpa.`,
+private reverse zones) included, see [targets.py](src/global_dns_observatory/sweep/targets.py).
+Traces have no attempt, time or referral-hop cap.
+Workers run `GDO_WORKER_CONCURRENCY` (default 16) tasks at once.
 
 ## Quickstart
 

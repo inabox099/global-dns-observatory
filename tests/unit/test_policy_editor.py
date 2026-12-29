@@ -16,7 +16,7 @@ from global_dns_observatory.probes.policy_config import (
     PolicyDenied, load_policy_config, parse_policy, read_policy_state, zone_qname,
 )
 from global_dns_observatory.storage.postgres.admin import NotFound
-from global_dns_observatory.sweep.targets import PRIMARY_TARGET, SWEEP_LABEL, sweep_zone
+from global_dns_observatory.sweep.targets import PRIMARY_TARGET, sweep_zone
 
 CH = sweep_zone("ch")
 
@@ -112,7 +112,7 @@ class PolicyEditorTests(unittest.TestCase):
     def test_validate_rejects_drafts_the_worker_could_not_use_safely(self):
         cases = {
             "duplicate": {"authorized": [grant(), grant()]},
-            re.escape(f"only {PRIMARY_TARGET} and {SWEEP_LABEL}.<tld>."): {"authorized": [grant("other.org.")]},
+            "only public DNS zones": {"authorized": [grant(".")]},
             "public unicast": {"authorized": [grant(endpoint="10.0.0.1")]},
             "inside the policy directory": {"recursion_fixture": {
                 "zone": "fixture.example.", "answer_ip": "192.0.2.10", "observation_dir": "../outside"}},

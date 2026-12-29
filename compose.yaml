@@ -15,6 +15,8 @@ x-app: &app
     CLICKHOUSE_PASSWORD: ${CLICKHOUSE_EXPORT_PASSWORD:-export_dev}
     GRAFANA_URL: http://localhost:3000
     ROOT_HINTS: /app/config/root-hints.txt
+    # Probe executions granted by the scheduler and run in parallel by the worker.
+    GDO_WORKER_CONCURRENCY: ${GDO_WORKER_CONCURRENCY:-16}
 
 x-web: &web
   init: true
@@ -168,11 +170,14 @@ services:
     <<: *app
     command: ["observatory-worker"]
     healthcheck: *app-health
+    # Workers share the task queue; the scheduler grants GDO_WORKER_CONCURRENCY per live worker.
+    scale: ${GDO_WORKER_REPLICAS:-2}
     environment:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:-observatory}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:-observatory_dev}
       ROOT_HINTS: /app/config/root-hints.txt
+      GDO_WORKER_CONCURRENCY: ${GDO_WORKER_CONCURRENCY:-16}
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -183,11 +188,22 @@ services:
     <<: *app
     command: ["observatory-ingestion"]
     healthcheck: *app-health
+    scale: ${GDO_INGESTION_REPLICAS:-2}
     depends_on:
       migrate:
         condition: service_completed_successfully
       rabbitmq:
         condition: service_healthy
+
+  # Admits zone apexes evidenced by stored responses and inventories them for daily tracing;
+  # sends no DNS queries itself.
+  discovery:
+    <<: *app
+    command: ["observatory-discovery"]
+    healthcheck: *app-health
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
   admin:
     build:
@@ -216,12 +232,22 @@ services:
 
   explorer-worker:
     <<: *explorer
-    command: ["python", "-m", "apps.explorer_api.worker"]
+    command: ["python", "-m", "apps.explorer_api.worker", "--lane", "discovery"]
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_USER: gdo_explorer_worker
       POSTGRES_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:-explorer_worker_dev}
       ROOT_HINTS: /app/config/root-hints.txt
+
+  explorer-lookup-worker:
+    <<: *explorer
+    command: ["python", "-m", "apps.explorer_api.worker", "--lane", "lookup"]
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_USER: gdo_explorer_worker
+      POSTGRES_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:-explorer_worker_dev}
+      ROOT_HINTS: /app/config/root-hints.txt
+      EXPLORER_LOOKUP_SLOTS: ${EXPLORER_LOOKUP_SLOTS:-8}
 
 volumes:
   postgres_cluster:

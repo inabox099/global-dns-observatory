@@ -39,7 +39,7 @@ def detail(kind, name, run):
                 dict(measurement_id="apex", owner=ZONE, rrtype="NS", role="child_ns", value=NS),
                 dict(measurement_id="apex", owner=ZONE, rrtype="NS", role="child_ns", value="ns.elsewhere.example."),
                 dict(measurement_id="soa", owner=ZONE, rrtype="SOA", role="soa", value=SOA, endpoint="192.0.2.53")]
-               if kind == "zone" else
+               if kind == "zone" or name == NS else
                [dict(measurement_id="address", owner=HOST, rrtype="AAAA", role="resolved", value="2001:db8::1")])
     sample = dict(qname=ZONE, qtype="SOA", endpoint="192.0.2.42", outcome="response",
                   transport="udp", flags=1024, rcode=0)
@@ -62,6 +62,30 @@ def detail(kind, name, run):
 def scope(record):
     import json
     return json.dumps([record["role"], record["zone"], record["parent_zone"], record["endpoint"]], separators=(",", ":"))
+
+
+def network_fixture(params):
+    root = dict(id="zone:.", kind="zone", name=".")
+    zone = dict(id=f"zone:{ZONE}", kind="zone", name=ZONE)
+    ns = dict(id=f"nameserver:{NS}", kind="nameserver", name=NS)
+    nodes = root, zone, ns
+    observation = dict(zone=ZONE, observed_at=STAMP, evidence_source="explorer", complete=True)
+    edges = [dict(observation, id="delegation", kind="delegation", source=root["id"], target=zone["id"],
+                  parent_zone=".", weight=0),
+             dict(observation, id="parent_ns", kind="parent_ns", source=zone["id"], target=ns["id"],
+                  parent_zone=".", weight=None),
+             dict(observation, id="child_ns", kind="child_ns", source=ns["id"], target=zone["id"],
+                  parent_zone=None, weight=None)]
+    focus = None
+    if "kind" in params:
+        focus = next((n for n in nodes if n["name"] == params["name"] and n["kind"] == params["kind"]), None)
+        if focus is None:
+            focus = dict(id=f"{params['kind']}:{params['name']}", kind=params["kind"], name=params["name"])
+        edges = [e for e in edges if focus["id"] in (e["source"], e["target"])]
+        incident = {v for e in edges for v in (e["source"], e["target"])} - {focus["id"]}
+        nodes = (focus, *(n for n in nodes if n["id"] in incident))
+    return dict(focus=focus, nodes=list(nodes), edges=edges, total_nodes=len(nodes), total_edges=len(edges),
+                previous_offset=None, next_offset=None)
 
 
 def health_detail():
@@ -189,10 +213,257 @@ class Explorer(unittest.TestCase):
         self.assertEqual(self.rdap_reads, [])
         self.assertEqual(self.rdap_posts, [])
 
+    def test_inventory_views_and_stable_map_overlays(self):
+        calls = []
+
+        def analytics(route):
+            url = urlsplit(route.request.url)
+            params = parse_qs(url.query)
+            if url.path.endswith("/relationships"):
+                evidence = dict(observed_at=STAMP, source="explorer", complete=True)
+                root = params["zone"] == ["."]
+                nameservers = [] if root else [
+                    dict(name=NS, parent_lists=True, child_lists=True),
+                    dict(name="ns.elsewhere.example.", parent_lists=False, child_lists=True),
+                    dict(name="missing.example.", parent_lists=True, child_lists=False),
+                ]
+                return route.fulfill(json=dict(
+                    parent_zone=None if root else ".", parent=None if root else dict(
+                        evidence, source="inventory", complete=False),
+                    child=None if root else evidence, nameservers=nameservers,
+                    total_nameservers=len(nameservers), next_offset=None))
+            calls.append((route.request.method, params))
+            if url.path.endswith("/summary"):
+                return route.fulfill(json=dict(
+                    observed_at=STAMP, zones=2, delegations=1, nameservers=1,
+                    dnssec=dict(secure=1, insecure=0, bogus=0, indeterminate=0, not_validated=1),
+                    ipv6=dict(present=1, absent=0, unknown=1),
+                    health=dict(good=1, fair=0, poor=0, bad=0, unknown=1),
+                    freshness=dict(fresh=1, recent=0, aging=0, stale=0, unknown=1),
+                    descendants=[dict(name=".", count=1)], children=[dict(name=".", count=1)],
+                    nameserver_zones=[dict(name=NS, count=1)], single_ns=[dict(name="net.", count=0)],
+                    dnssec_failures=[]))
+            root = dict(name=".", observed=True, descendants=1, children=1, hidden_children=0,
+                        depth_hidden_children=0, dnssec="not_validated", ipv6="unknown", health="unknown",
+                        freshness="unknown", subtree=dict(
+                            dnssec=dict(secure=1, not_validated=1), ipv6=dict(present=1, unknown=1),
+                            health=dict(good=1, unknown=1), freshness=dict(fresh=1, unknown=1)))
+            child = dict(root, name="net.", descendants=0, children=0, dnssec="secure", ipv6="present",
+                         health="good", freshness="fresh", subtree=dict(
+                             dnssec=dict(secure=1), ipv6=dict(present=1), health=dict(good=1),
+                             freshness=dict(fresh=1)))
+            return route.fulfill(json=dict(
+                observed_at=STAMP, nodes=[root, child], edges=[dict(parent=".", child="net.", weight=0)],
+                omitted_by_depth=1, omitted_by_budget=0, next_child_offset=None))
+
+        self.page.route("**/api/v1/analytics/**", analytics)
+        self.page.get_by_role("link", name="Statistics", exact=True).click()
+        expect(self.page.get_by_role("heading", name="Most-used nameservers")).to_be_visible()
+        expect(self.page.get_by_role("heading", name="Health coverage")).to_be_visible()
+        expect(self.page.get_by_role("heading", name="Evidence freshness")).to_be_visible()
+        expect(self.page.get_by_role("heading", name="Single-nameserver zones")).to_be_visible()
+        expect(self.page.get_by_text("Terminal AAAA observed: 1")).to_be_visible()
+        self.page.get_by_role("link", name="Zone Map", exact=True).click()
+        self.page.wait_for_function("() => document.querySelector('.analytics-map')?.cytoscape !== undefined")
+        canvas = self.page.locator(".analytics-map")
+        selection = self.page.get_by_role("region", name="Selected zone")
+        self.page.get_by_role("button", name="View selected zone relationships").press("Enter")
+        expect(selection).to_be_focused()
+        expect(selection).to_contain_text("None (DNS root)")
+        expect(selection).to_contain_text("No nameserver relationships were recorded")
+        def state():
+            return canvas.evaluate("""el => {
+              const cy = el.cytoscape, node = cy.getElementById("net."), edge = cy.getElementById("edge:net.");
+              return {status: node.data("status"), position: node.position(), share: edge.data("share"),
+                color: edge.data("color"), zoom: cy.zoom(), pan: cy.pan()};
+            }""")
+        initial = state()
+        self.page.get_by_role("link", name="DNSSEC", exact=True).click()
+        self.assertEqual(state()["status"], "secure")
+        self.assertEqual(state()["share"], 1)
+        self.assertEqual(state()["color"], "rgb(20,133,93)")
+        self.page.get_by_role("link", name="IPv6", exact=True).click()
+        self.assertEqual(state()["status"], "present")
+        self.assertEqual(state()["share"], 1)
+        self.page.get_by_role("link", name="Health", exact=True).click()
+        self.assertEqual(state()["status"], "good")
+        self.page.get_by_role("link", name="Freshness", exact=True).click()
+        self.assertEqual(state()["status"], "fresh")
+        self.assertEqual(state()["position"], initial["position"])
+        self.assertEqual(len(calls), 2, "Overlay changes must not reload or reposition nodes")
+        canvas.scroll_into_view_if_needed()
+        midpoint = canvas.evaluate("""el => {
+          const cy = el.cytoscape, p = cy.getElementById("edge:net.").renderedMidpoint();
+          const r = el.getBoundingClientRect();
+          return {x: r.left + p.x, y: r.top + p.y};
+        }""")
+        self.page.mouse.move(midpoint["x"], midpoint["y"])
+        expect(self.page.locator(".analytics-tooltip")).to_contain_text("Under 1 day: 1")
+        self.page.get_by_role("button", name="Zoom in").click()
+        self.assertAlmostEqual(state()["zoom"], min(5, initial["zoom"] * 1.25), places=2)
+        self.page.get_by_role("img", name=re.compile("Delegation network")).press("ArrowRight")
+        self.assertAlmostEqual(state()["pan"]["x"], initial["pan"]["x"] - 50, places=0)
+        self.page.get_by_role("button", name="Fit map").click()
+        self.assertAlmostEqual(state()["zoom"], initial["zoom"], places=2)
+        self.page.get_by_text("Visible zones and edge weights").click()
+        node = self.page.get_by_role("button", name="net.", exact=True)
+        expect(node).to_have_attribute("data-status", "fresh")
+        node.press("Enter")
+        expect(selection.get_by_role("heading", name="net.")).to_be_visible()
+        expect(selection.get_by_role("heading", name="Recorded relationships")).to_be_visible()
+        expect(selection).to_contain_text("Partial listing · Inventory")
+        expect(selection).to_contain_text("Complete listing · Explorer")
+        expect(selection.get_by_role("row", name=re.compile(re.escape("ns.elsewhere.example.")))).to_contain_text("Not observed")
+        expect(selection.get_by_role("row", name=re.compile(re.escape("missing.example.")))).to_contain_text("Not listed")
+        expect(selection.get_by_role("link", name=NS, exact=True)).to_have_attribute(
+            "href", f"#kind=nameserver&name={NS}&section=relationships&zone=net.")
+        expect(selection.get_by_role("link", name="ns.elsewhere.example.", exact=True)).to_have_attribute(
+            "href", "#kind=nameserver&name=ns.elsewhere.example.&section=relationships&zone=net.&role=child_ns")
+        expect(self.page.get_by_role("columnheader", name="Edge weight")).to_be_visible()
+        self.page.get_by_role("searchbox", name="Find a branch").fill("net.")
+        self.page.get_by_role("button", name="Open branch").click()
+        expect(self.page.get_by_role("link", name="All branches")).to_be_visible()
+        expect(self.page).to_have_url(re.compile(r"branch=net\."))
+        expect(self.page.locator(".analytics-map")).to_be_visible()
+        self.assertEqual(calls[-1], ("GET", {"depth": ["3"], "branch": ["net."], "child_offset": ["0"]}))
+        selection.get_by_role("link", name="missing.example.", exact=True).click()
+        expect(self.page.get_by_role("status")).to_contain_text("No stored nameserver snapshot")
+        self.assertEqual(self.posts, [])
+
+    def test_relationship_network_depth_and_nameserver_set_hover(self):
+        requests = []
+        group = dict(id="nameserver_group:base", kind="nameserver_group", name="Base set", members=[NS])
+        larger = dict(id="nameserver_group:larger", kind="nameserver_group", name="Larger set",
+                      members=[NS, "extra.net."])
+
+        def network(route):
+            params = {k: v[0] for k, v in parse_qs(urlsplit(route.request.url).query).items()}
+            requests.append(params)
+            data = network_fixture(params)
+            if params.get("name") != ZONE:
+                return route.fulfill(json=data)
+            data["nodes"] = [data["focus"], group]
+            apex = next(edge for edge in data["edges"] if edge["kind"] == "child_ns")
+            data["edges"] = [dict(apex, source=group["id"])]
+            if params.get("depth") == "2":
+                data["nodes"].append(larger)
+                data["edges"].append(dict(id="extends", kind="extends", source=group["id"], target=larger["id"],
+                                          zone=None, parent_zone=None, observed_at=None, evidence_source=None,
+                                          complete=None, weight=None))
+            return route.fulfill(json=dict(data, total_nodes=len(data["nodes"]), total_edges=len(data["edges"])))
+
+        self.page.route("**/api/v1/analytics/relationship-network?*", network)
+        expect(self.page.get_by_role("heading", name="DNS explorer", exact=True)).to_be_visible()
+        self.page.goto(f"http://127.0.0.1:{self.server.server_port}/#view=relationship-network&kind=zone&name={ZONE}")
+        self.page.reload()
+        expect(self.page.get_by_role("img", name="DNS relationship network: 2 nodes, 1 edges")).to_be_visible()
+        hops = self.page.get_by_label("Number of hops")
+        expect(hops).to_have_value("1")
+        hops.select_option("2")
+        canvas = self.page.get_by_role("img", name="DNS relationship network: 3 nodes, 2 edges")
+        expect(canvas).to_be_visible()
+        self.page.wait_for_function("() => document.querySelector('.relationship-network')?.cytoscape !== undefined")
+        self.assertEqual((requests[-1]["depth"], requests[-1]["grouped"]), ("2", "true"))
+        canvas.scroll_into_view_if_needed()
+        point = canvas.evaluate("""el => {
+          const point = el.cytoscape.getElementById('nameserver_group:larger').renderedPosition();
+          const rect = el.getBoundingClientRect();
+          return [rect.left + point.x, rect.top + point.y];
+        }""")
+        self.page.mouse.move(*point)
+        expect(self.page.get_by_role("tooltip")).to_contain_text("extra.net.")
+        self.page.get_by_text("Visible relationships", exact=True).click()
+        self.page.get_by_role("button", name="Extends set", exact=True).click()
+        expect(self.page.get_by_role("region", name="Network selection")).to_contain_text(
+            "Additional nameservers: extra.net.")
+        self.page.get_by_label("Grouping source").select_option("referral")
+        expect(self.page).to_have_url(re.compile(r"group_source=referral"))
+        self.assertEqual((requests[-1]["depth"], requests[-1]["grouped"], requests[-1]["group_source"]),
+                         ("2", "true", "referral"))
+        self.page.get_by_label("Node type").select_option("nameserver")
+        self.page.get_by_role("searchbox", name="Node name").fill(NS)
+        self.page.get_by_role("button", name="Explore 2 hops").click()
+        expect(self.page.get_by_role("heading", name=f"Nameserver: {NS}")).to_be_visible()
+        expect(hops).to_have_value("2")
+        self.assertEqual(requests[-1]["depth"], "2")
+        self.assertNotIn("grouped", requests[-1])
+        self.page.get_by_role("link", name="DNS root (2 hops)").click()
+        expect(self.page.get_by_role("heading", name="Zone: .", exact=True)).to_be_visible()
+        expect(hops).to_have_value("2")
+        self.assertEqual(requests[-1]["group_source"], "referral")
+
+    def test_relationship_network_opens_one_hop_from_explorer_and_can_follow_neighbors(self):
+        self.page.get_by_role("link", name="Relationship Network", exact=True).click()
+        canvas = self.page.get_by_role("img", name="DNS relationship network: 3 nodes, 3 edges")
+        expect(canvas).to_be_visible()
+        self.page.wait_for_function("() => document.querySelector('.relationship-network')?.cytoscape !== undefined")
+        self.assertEqual(canvas.evaluate("""el => el.cytoscape.edges().map(e => e.style("line-style"))"""),
+                         ["solid", "dashed", "dotted"])
+        self.page.get_by_text("Visible relationships", exact=True).click()
+        self.page.get_by_role("button", name="Parent NS listing", exact=True).press("Enter")
+        selection = self.page.get_by_role("region", name="Network selection")
+        expect(selection).to_contain_text("Referring zone: .")
+        expect(selection).to_contain_text("Complete listing · Explorer")
+
+        def layout_state():
+            return canvas.evaluate("""el => {
+              const cy = el.cytoscape, root = cy.getElementById("zone:.");
+              const {x, y} = root.renderedPosition();
+              return {
+                centerError: Math.hypot(x - cy.width() / 2, y - cy.height() / 2),
+                rootLocked: root.locked(),
+                positions: cy.nodes().map(node => node.position()),
+                zoneLabelsVisible: cy.nodes(".zone").every(node => node.style("label") === node.data("name")),
+              };
+            }""")
+
+        algorithm = self.page.get_by_label("Layout algorithm")
+        expect(algorithm).to_have_value("force")
+        scattered = layout_state()
+        self.assertLess(scattered["centerError"], 1)
+        self.assertFalse(scattered["rootLocked"])
+        self.assertTrue(scattered["zoneLabelsVisible"])
+        algorithm.select_option("orbit")
+        expect(self.page).to_have_url(re.compile(r"layout=orbit$"))
+        self.page.wait_for_function(
+            """positions => document.querySelector('.relationship-network').cytoscape.nodes()
+               .some((node, i) => node.position().x !== positions[i].x || node.position().y !== positions[i].y)""",
+            arg=scattered["positions"])
+        self.assertLess(layout_state()["centerError"], 1)
+        expect(selection).to_contain_text("Referring zone: .")
+        self.page.reload()
+        expect(algorithm).to_have_value("orbit")
+
+        base_url = f"http://127.0.0.1:{self.server.server_port}"
+        self.page.goto(f"{base_url}/#kind=zone&name={ZONE}")
+        link = self.page.get_by_role("link", name=f"Network: {NS} in Relationship Network")
+        expect(link).to_have_attribute("href", f"#view=relationship-network&kind=nameserver&name={NS}&zone={ZONE}")
+        link.click()
+        expect(self.page.get_by_role("heading", name=f"Nameserver: {NS}", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("status").filter(has_text="One hop")).to_contain_text("2 of 2 relationships")
+        self.page.wait_for_function("() => document.querySelector('.relationship-network')?.cytoscape !== undefined")
+        canvas = self.page.get_by_role("img", name="DNS relationship network: 2 nodes, 2 edges")
+        self.assertEqual(canvas.evaluate("el => el.cytoscape.edges('.network-context').length"), 2)
+        self.assertEqual(canvas.evaluate("el => el.cytoscape.nodes('.network-focus').first().id()"), f"nameserver:{NS}")
+        self.page.reload()
+        expect(canvas).to_be_visible()
+        self.page.get_by_text("Visible nodes", exact=True).click()
+        self.page.get_by_role("link", name=f"{ZONE} (Zone)", exact=True).click()
+        expect(self.page.get_by_role("heading", name=f"Zone: {ZONE}", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("img", name="DNS relationship network: 3 nodes, 3 edges")).to_be_visible()
+        self.page.get_by_role("link", name="DNS root (one hop)").click()
+        expect(self.page.get_by_role("img", name="DNS relationship network: 2 nodes, 1 edges")).to_be_visible()
+        self.page.get_by_role("searchbox", name="Node name").fill("missing.net.")
+        self.page.get_by_role("button", name="Explore one hop").click()
+        expect(self.page.get_by_text("No stored relationships for this node.")).to_be_visible()
+        self.assertEqual(self.posts, [])
+
     def route(self, route):
         url = urlsplit(route.request.url)
         params = {k: v[0] for k, v in parse_qs(url.query).items()}
         resource = url.path.rsplit("/", 1)[-1]
+        if resource == "relationship-network":
+            return route.fulfill(json=network_fixture(params))
         if url.path.startswith("/api/v1/rdap"):
             if route.request.method == "POST":
                 self.rdap_posts.append(route.request.post_data_json)
@@ -207,6 +478,8 @@ class Explorer(unittest.TestCase):
             kind = "zone" if resource == "zones" else "nameserver"
             run = params.get("run_id", "latest")
             self.reads.append((kind, params["name"], run))
+            if params["name"] == "missing.example.":
+                return route.fulfill(status=404, json=dict(detail="No stored observation for this selector"))
             data = self.observation or detail(kind, params["name"], run)
             if kind == "zone" and not self.observation:
                 data["rdap"] = self.rdap_results.get(run)
@@ -256,12 +529,37 @@ class Explorer(unittest.TestCase):
         selection = panel.get_by_role("region", name="Selected nameserver")
         expect(selection).to_contain_text("192.0.2.53")
         expect(selection).to_contain_text("Answered authoritatively")
-        selection.get_by_role("button", name="Open nameserver view").click()
-        expect(self.page.get_by_role("tab", name="Addresses")).to_be_visible()
+        selection.get_by_role("link", name="Open nameserver view").click()
+        expect(self.page.get_by_role("tab", name="Delegation graph")).to_have_attribute("aria-selected", "true")
+        expect(self.page.locator(".relationship-match").first).to_be_focused()
         self.assertEqual(self.reads[-1], ("nameserver", NS, "older"))
         self.page.go_back()
         expect(self.page.locator(".reason")).to_contain_text("reason-older")
         self.assertFalse(self.posts)
+
+    def test_nameserver_relationship_deep_links(self):
+        self.open_zone()
+        self.tab("Nameservers").get_by_role("link", name=NS, exact=True).press("Enter")
+        links = self.page.locator(".relationships")
+        expect(links).to_have_attribute("open", "")
+        expect(links.locator(".relationship-match")).to_have_count(3)
+        expect(links.locator(".relationship-match").first).to_be_focused()
+        self.assertEqual(self.reads[-1], ("nameserver", NS, "latest"))
+        base = f"http://127.0.0.1:{self.server.server_port}/#kind=nameserver"
+        self.page.goto(f"{base}&name={NS}&section=relationships&zone={ZONE.upper().rstrip('.')}&role=child_ns")
+        self.page.reload()
+        expect(links.locator(".relationship-match")).to_have_count(1)
+        expect(links.locator(".relationship-match")).to_contain_text("child lists")
+        self.page.goto(f"{base}&name={NS}&section=relationships&zone=unrecorded.example.")
+        expect(links).to_contain_text("no recorded relationship matching the link")
+        links.get_by_role("button", name="Show all relationships").click()
+        expect(links.locator("article.path")).to_have_count(4)
+        self.page.goto(f"{base}&name=missing.example.&section=relationships")
+        expect(self.page.get_by_text("No stored nameserver snapshot", exact=False)).to_be_visible()
+        expect(self.page.get_by_role("button", name="Discover now")).to_be_enabled()
+        self.assertFalse(self.posts)
+        self.page.goto(f"{base}&name={NS}")
+        expect(self.page.get_by_role("tab", name="Addresses")).to_have_attribute("aria-selected", "true")
 
     def test_discover_unlisted_nameserver_and_isolate_samples(self):
         expect(self.page.get_by_role("combobox")).to_have_count(0)

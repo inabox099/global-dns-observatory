@@ -1,14 +1,13 @@
 """Public explorer worker entry point.
 
 Run from the application directory containing config/root-hints.txt. Discovery
-and its direct samples share one deadline and attempt budget; the independent
-zone validator enforces its own limits. Only per-server samples are exposed:
+and its direct samples have no query or time cap; the independent zone validator
+enforces its own limits. Only per-server samples are exposed:
 server-check attempts, plus the trace's apex SOA query relabelled to the
 nameserver that answered it (that address is not re-checked by the trace).
 """
 
 import logging
-import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from itertools import islice
@@ -16,13 +15,13 @@ from pathlib import Path
 
 from global_dns_observatory.contracts.models import TraceResult, now
 from global_dns_observatory.probes.dns_trace.adapter import Adapter, BudgetExceeded, Probe, reachable_versions
+from global_dns_observatory.probes.dns_trace.referral_cache import shared_cache
 from global_dns_observatory.probes.dns_trace.trace import Trace, root_addresses
 
+from . import discovery_queue
 from .discovery_policy import public_name, public_unicast
 
 _ROOT_HINTS = Path("config/root-hints.txt")
-_QUERY_LIMIT = 256
-_SECONDS = 30
 _SAMPLE_LIMIT = 3
 _RECORD_LIMIT = 512
 _SAMPLE_BRANCH = "server-check:"
@@ -31,19 +30,19 @@ _APEX_BRANCH = "child-soa"
 
 class PublicAdapter(Adapter):
     def __init__(self) -> None:
-        super().__init__(time.monotonic() + _SECONDS, limit=_QUERY_LIMIT)
+        super().__init__()
         self.samples: list[dict] = []
 
     def destination_port(self, endpoint: str) -> int:
         if not public_unicast(endpoint):
-            raise BudgetExceeded("unsafe_endpoint")
+            raise BudgetExceeded("non_unicast_endpoint")
         return 53
 
     def screen(self, probe: Probe) -> Probe:
         try:
             target = public_name(probe.name)
         except ValueError as exc:
-            raise BudgetExceeded("excluded_namespace") from exc
+            raise BudgetExceeded("invalid_dns_name") from exc
         if probe.recursion_desired or probe.rrtype not in {"NS", "SOA", "A", "AAAA"}:
             raise BudgetExceeded("disallowed_query")
         return replace(probe, name=target)
@@ -128,7 +127,7 @@ def collect(kind: str, name: str) -> dict:
     rdap = None
     conformance = None
     with PublicAdapter() as adapter:
-        trace = PublicTrace(adapter, root_addresses(_ROOT_HINTS), reachable_versions())
+        trace = PublicTrace(adapter, root_addresses(_ROOT_HINTS), reachable_versions(), shared_cache())
         if kind == "zone":
             from .validation import validate_zone
 
@@ -153,6 +152,8 @@ def collect(kind: str, name: str) -> dict:
         "dnssec": dnssec,
         "rdap": rdap,
         "conformance": conformance,
+        # Not stored with the run: the worker hands these to the observatory discovery queue.
+        "_discovery": discovery_queue.from_attempts(adapter.attempts),
     }
 
 

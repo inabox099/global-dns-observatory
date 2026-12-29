@@ -5,7 +5,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -25,6 +25,7 @@ from global_dns_observatory.contracts.models import (
     TransferResult, canonical, now,
 )
 from global_dns_observatory.contracts.policy import PolicyScope, ProbeType
+from global_dns_observatory.discovery.response_apex import attempt_observations
 from global_dns_observatory.probes.policy_config import check_endpoint
 from global_dns_observatory.probes.recursion_evidence import check_out_of_zone
 from global_dns_observatory.probes.registry import MAX_PROTOCOL_ENDPOINTS
@@ -33,15 +34,15 @@ from global_dns_observatory.sweep.targets import is_allowed_target
 
 Row = dict[str, Any]
 
-DAILY_ATTEMPT_BUDGET = 10_000
-OUTSTANDING_LIMIT = 100
 DEFAULT_ALLOWANCE = 128
 RDAP_ALLOWANCE = 12
 RATE_LIMIT_ALLOWANCE = 4096
+# A running trace is expired only when its worker restarts or stops heartbeating for this long.
+WORKER_LOST_SECONDS = 60
 
 
-def reservation(probe_type: str, trace_allowance: int | None = None) -> int:
-    """Attempts reserved against the daily budget when a task is dispatched.
+def reservation(probe_type: str, trace_allowance: int | None = None) -> int | None:
+    """Attempts reserved when a task is dispatched; None means uncapped (DNS traces by default).
 
     Reservations are provisional: `finish_result` lowers them to the attempts actually used.
     """
@@ -49,7 +50,7 @@ def reservation(probe_type: str, trace_allowance: int | None = None) -> int:
         return RATE_LIMIT_ALLOWANCE
     if probe_type == "rdap_enrich":
         return RDAP_ALLOWANCE
-    if probe_type == "dns_trace" and trace_allowance is not None:
+    if probe_type == "dns_trace":
         return trace_allowance
     return DEFAULT_ALLOWANCE
 
@@ -240,10 +241,6 @@ def submit_in_transaction(conn: psycopg.Connection[Row], target: str, key: str, 
         ):
             raise ValueError("Idempotency key already belongs to another target or probe scope")
         return existing["task_id"]
-    if required(conn.execute(
-        "SELECT count(*) AS total FROM observatory.probe_task WHERE state IN ('queued','dispatched','running')"
-    ).fetchone())["total"] >= OUTSTANDING_LIMIT:
-        raise ValueError(f"Outstanding task limit ({OUTSTANDING_LIMIT}) reached")
     task_id = uuid4()
     conn.execute(
         "INSERT INTO observatory.probe_task(task_id,request_key,target,probe_type,endpoint,probe_options,recurring) "
@@ -288,69 +285,89 @@ def heartbeat(dsn: str, startup: UUID, sent_at: datetime, execution_id: UUID | N
         raise ValueError("Stale or invalid worker heartbeat")
     with connect(dsn) as conn:
         conn.execute(
-            "INSERT INTO observatory.worker_state VALUES(true,%s,%s) ON CONFLICT(singleton) "
-            "DO UPDATE SET startup_id=excluded.startup_id,heartbeat_at=excluded.heartbeat_at "
+            "INSERT INTO observatory.worker_state(startup_id,heartbeat_at) VALUES(%s,%s) ON CONFLICT(startup_id) "
+            "DO UPDATE SET heartbeat_at=excluded.heartbeat_at "
             "WHERE observatory.worker_state.heartbeat_at<=excluded.heartbeat_at", (startup, sent_at),
         )
+        conn.execute("DELETE FROM observatory.worker_state WHERE heartbeat_at<now()-interval '1 day'")
         if execution_id is not None:
+            # Workers share one task queue, so the execution belongs to whichever worker started it.
             row = conn.execute(
-                "UPDATE observatory.probe_execution SET state='running' WHERE execution_id=%s "
-                "AND worker_startup=%s AND state='dispatched' AND expires_at>now() RETURNING task_id",
-                (execution_id, startup),
+                "UPDATE observatory.probe_execution SET state='running',worker_startup=%s WHERE execution_id=%s "
+                "AND state='dispatched' AND expires_at>now() RETURNING task_id",
+                (startup, execution_id),
             ).fetchone()
             if row:
                 conn.execute("UPDATE observatory.probe_task SET state='running',updated_at=now() "
                              "WHERE task_id=%s AND execution_id=%s", (row["task_id"], execution_id))
 
 
-def schedule(dsn: str) -> None:
+def schedule(dsn: str, concurrency: int = 1) -> None:
+    """Expire overdue executions, then grant queued tasks until each live worker has `concurrency` executions."""
     with connect(dsn) as conn:
         conn.execute("SELECT pg_advisory_xact_lock(830003)")
-        worker = conn.execute("SELECT * FROM observatory.worker_state WHERE heartbeat_at>now()-interval '15 seconds'").fetchone()
+        workers = [row["startup_id"] for row in conn.execute(
+            "SELECT startup_id FROM observatory.worker_state WHERE heartbeat_at>now()-interval '15 seconds'").fetchall()]
+        # Grants expire if not started in time. A running trace has no deadline and expires only when
+        # its worker is gone; other running probes keep their grant deadline.
         expired = conn.execute(
-            "UPDATE observatory.probe_execution SET state='expired' WHERE expires_at<now() AND state IN ('dispatched','running') RETURNING task_id"
+            "UPDATE observatory.probe_execution e SET state='expired' FROM observatory.probe_task t "
+            "WHERE t.task_id=e.task_id AND e.state IN ('dispatched','running') AND CASE "
+            "WHEN e.state='running' AND t.probe_type='dns_trace' THEN NOT EXISTS ("
+            "SELECT 1 FROM observatory.worker_state w WHERE w.startup_id=e.worker_startup "
+            "AND w.heartbeat_at>now()-make_interval(secs => %s)) "
+            "ELSE e.expires_at<now() END RETURNING e.task_id", (WORKER_LOST_SECONDS,),
         ).fetchall()
         for item in expired:
             conn.execute(
                 "UPDATE observatory.probe_task SET state=CASE WHEN dispatch_count<2 THEN 'queued' ELSE 'expired' END,"
                 "error='execution_deadline',updated_at=now() WHERE task_id=%s AND state IN ('dispatched','running')", (item["task_id"],),
             )
-        if not worker or conn.execute("SELECT 1 FROM observatory.probe_task WHERE state IN ('dispatched','running')").fetchone():
+        if not workers:
             return
-        task = conn.execute(
+        live = required(conn.execute(
+            "SELECT count(*) AS n FROM observatory.probe_task WHERE state IN ('dispatched','running')"
+        ).fetchone())["n"]
+        capacity = concurrency * len(workers)
+        if live >= capacity:
+            return
+        load = dict.fromkeys(workers, 0)
+        for row in conn.execute("SELECT worker_startup,count(*) AS n FROM observatory.probe_execution "
+                                "WHERE state IN ('dispatched','running') AND worker_startup=ANY(%s) "
+                                "GROUP BY worker_startup", (workers,)).fetchall():
+            load[row["worker_startup"]] = row["n"]
+        tasks = conn.execute(
             "SELECT t.*,s.trace_allowance FROM observatory.probe_task t "
             "LEFT JOIN observatory.sweep_item i ON i.task_id=t.task_id "
             "LEFT JOIN observatory.sweep s ON s.sweep_id=i.sweep_id "
             "WHERE t.state='queued' AND (s.sweep_id IS NULL OR s.state='active') "
-            "ORDER BY (s.sweep_id IS NOT NULL OR t.recurring),t.created_at LIMIT 1 FOR UPDATE OF t"
-        ).fetchone()
-        if not task:
-            return
-        charged = required(conn.execute(
-            "SELECT coalesce(sum(allowance),0) AS total FROM observatory.probe_execution "
-            "WHERE reserved_at >= date_trunc('day',now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'"
-        ).fetchone())["total"]
-        allowance = reservation(task["probe_type"], task["trace_allowance"])
-        if charged + allowance > DAILY_ATTEMPT_BUDGET:
-            conn.execute("UPDATE observatory.probe_task SET error='daily_budget_deferred' WHERE task_id=%s", (task["task_id"],))
-            return
+            "ORDER BY (s.sweep_id IS NOT NULL OR t.recurring),t.created_at LIMIT %s FOR UPDATE OF t",
+            (capacity - live,),
+        ).fetchall()
         current = now()
-        midnight = datetime.combine(current.date() + timedelta(days=1), datetime.min.time(), timezone.utc)
-        grant = Task(
-            task_id=task["task_id"], execution_id=uuid4(), worker_startup=worker["startup_id"],
-            target=task["target"],
-            expires_at=min(current + timedelta(seconds=300 if task["probe_type"] == "ns_rate_limit" else 120), midnight),
-            probe_type=task["probe_type"], policy_scope=task_scope(task), max_attempts=allowance,
-        )
-        conn.execute(
-            "INSERT INTO observatory.probe_execution(execution_id,task_id,worker_startup,expires_at,allowance) "
-            "VALUES(%s,%s,%s,%s,%s)", (grant.execution_id, grant.task_id, grant.worker_startup, grant.expires_at, grant.max_attempts),
-        )
-        conn.execute("INSERT INTO observatory.dispatch_outbox VALUES(%s,%s,NULL)", (grant.execution_id, Jsonb(grant.model_dump(mode="json", exclude_none=True))))
-        conn.execute(
-            "UPDATE observatory.probe_task SET state='dispatched',execution_id=%s,dispatch_count=dispatch_count+1,"
-            "error=NULL,updated_at=now() WHERE task_id=%s", (grant.execution_id, grant.task_id),
-        )
+        cache_seconds = required(conn.execute(
+            "SELECT referral_cache_seconds FROM gdo_admin.settings").fetchone())["referral_cache_seconds"]
+        for task in tasks:
+            # Addressed to the least-loaded worker for accounting; any live worker consuming the queue may run it.
+            worker = min(load, key=lambda startup: load[startup])
+            load[worker] += 1
+            grant = Task(
+                task_id=task["task_id"], execution_id=uuid4(), worker_startup=worker,
+                target=task["target"],
+                expires_at=current + timedelta(seconds=300 if task["probe_type"] == "ns_rate_limit" else 120),
+                probe_type=task["probe_type"], policy_scope=task_scope(task),
+                max_attempts=reservation(task["probe_type"], task["trace_allowance"]),
+                referral_cache_seconds=cache_seconds if task["probe_type"] == "dns_trace" else None,
+            )
+            conn.execute(
+                "INSERT INTO observatory.probe_execution(execution_id,task_id,worker_startup,expires_at,allowance) "
+                "VALUES(%s,%s,%s,%s,%s)", (grant.execution_id, grant.task_id, grant.worker_startup, grant.expires_at, grant.max_attempts),
+            )
+            conn.execute("INSERT INTO observatory.dispatch_outbox VALUES(%s,%s,NULL)", (grant.execution_id, Jsonb(grant.model_dump(mode="json", exclude_none=True))))
+            conn.execute(
+                "UPDATE observatory.probe_task SET state='dispatched',execution_id=%s,dispatch_count=dispatch_count+1,"
+                "error=NULL,updated_at=now() WHERE task_id=%s", (grant.execution_id, grant.task_id),
+            )
 
 
 def ingest(dsn: str, event: Event) -> None:
@@ -404,7 +421,8 @@ def ingest(dsn: str, event: Event) -> None:
         if result is None or result.target != event.target or sum(r["kind"] == "result" for r in rows) != 1:
             raise ValueError("Invalid probe result")
         attempts = [r for r in rows if r["kind"] == "attempt"]
-        if (not isinstance(result, RDAPResult) and result.attempt_count != len(attempts)) or result.attempt_count > execution["allowance"]:
+        if (not isinstance(result, RDAPResult) and result.attempt_count != len(attempts)) or (
+                execution["allowance"] is not None and result.attempt_count > execution["allowance"]):
             raise ValueError("Manifest attempt count/allowance mismatch")
         if set(manifest.members) != {str(r["event_id"]) for r in rows if r["kind"] != "finished"}:
             raise ValueError("Manifest has undeclared evidence")
@@ -417,6 +435,7 @@ def ingest(dsn: str, event: Event) -> None:
             measurements[attempt.measurement_id] = attempt
         if not isinstance(result, TraceResult):
             validate_policy_result(result, measurements)
+            queue_response_observations(conn, measurements)
             finish_result(conn, task, event, result)
             return
         for record in result.records:
@@ -465,7 +484,20 @@ def ingest(dsn: str, event: Event) -> None:
         store_graph(conn, event, result, measurements)
         if task["execution_id"] == event.execution_id:
             reconcile(conn, event, result)
+        queue_response_observations(conn, measurements)
         finish_result(conn, task, event, result)
+
+
+def queue_response_observations(conn: psycopg.Connection[Row], measurements: dict[UUID, Attempt]) -> None:
+    """Queue the validated responses of a finished execution that evidence a zone apex."""
+    rows = [(f"core:{attempt.measurement_id}", attempt.finished_at, Jsonb(observation))
+            for attempt, observation in attempt_observations(measurements.values())]
+    if rows:
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO observatory.response_observation(source_key,source_mode,observed_at,observation) "
+                "VALUES(%s,'core',%s,%s) ON CONFLICT (source_key) DO NOTHING", rows,
+            )
 
 
 def validate_policy_result(
@@ -814,6 +846,11 @@ def provision_runtime(dsn: str, password: str) -> None:
         conn.execute("GRANT SELECT ON gdo_admin.settings,gdo_admin.timer,gdo_admin.member TO observatory_runtime")
         conn.execute("GRANT UPDATE (next_due_at,last_task_id) ON gdo_admin.timer TO observatory_runtime")
         conn.execute("GRANT DELETE ON gdo_admin.member TO observatory_runtime")
+        # Response discovery inventories admitted apexes in the core schedule and in Explorer.
+        conn.execute("GRANT SELECT ON gdo_admin.zone_group TO observatory_runtime")
+        conn.execute("GRANT INSERT ON gdo_admin.member,gdo_admin.timer TO observatory_runtime")
+        conn.execute("GRANT USAGE ON SCHEMA gdo_explorer TO observatory_runtime")
+        conn.execute("GRANT SELECT,INSERT ON gdo_explorer.discovered_zone TO observatory_runtime")
 
 
 def provision_explorer(dsn: str, api_password: str, worker_password: str) -> None:
@@ -825,6 +862,7 @@ def provision_explorer(dsn: str, api_password: str, worker_password: str) -> Non
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA gdo_explorer TO {}").format(sql.Identifier(role)))
         conn.execute("GRANT SELECT ON gdo_explorer.jobs,gdo_explorer.runs,gdo_explorer.members,"
                      "gdo_explorer.legacy_samples,gdo_explorer.rdap_runs TO gdo_explorer_api")
+        conn.execute("GRANT SELECT ON gdo_explorer.analytics_evidence,gdo_explorer.analytics_aaaa TO gdo_explorer_api")
         conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.submit(text,text,text) TO gdo_explorer_api")
         conn.execute("GRANT SELECT,UPDATE,DELETE ON gdo_explorer.job TO gdo_explorer_worker")
         conn.execute("GRANT SELECT,INSERT,DELETE ON gdo_explorer.member TO gdo_explorer_worker")
@@ -840,6 +878,7 @@ def provision_explorer(dsn: str, api_password: str, worker_password: str) -> Non
         for role in ("gdo_explorer_api", "gdo_explorer_worker"):
             conn.execute(sql.SQL("GRANT EXECUTE ON FUNCTION gdo_explorer.schedule_managed(interval,integer) TO {}")
                          .format(sql.Identifier(role)))
+        conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.schedule_discovered(interval,integer) TO gdo_explorer_worker")
         conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.enqueue_managed(uuid,text[],interval) TO gdo_explorer_api")
         # DNS lookups: the API admits, reads and cancels; only the worker sends queries and stores results.
         conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.submit_lookup(jsonb,text,text),"
@@ -848,7 +887,10 @@ def provision_explorer(dsn: str, api_password: str, worker_password: str) -> Non
                      "gdo_explorer.resolvers TO gdo_explorer_api")
         conn.execute("GRANT SELECT,INSERT,DELETE ON gdo_explorer.lookup_query,gdo_explorer.lookup_record "
                      "TO gdo_explorer_worker")
-        conn.execute("GRANT SELECT ON gdo_explorer.lookups,gdo_explorer.resolvers TO gdo_explorer_worker")
+        conn.execute("GRANT SELECT ON gdo_explorer.lookups,gdo_explorer.resolvers,gdo_explorer.trace_settings "
+                     "TO gdo_explorer_worker")
+        conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.enqueue_discovery(jsonb) TO gdo_explorer_worker")
+        conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.enqueue_lookup_zones(uuid) TO gdo_explorer_worker")
 
 
 def provision_admin(dsn: str, password: str) -> None:

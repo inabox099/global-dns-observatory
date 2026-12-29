@@ -57,7 +57,7 @@ class ImportCsvTests(unittest.TestCase):
         self.assertEqual(rows[0], {"line": 2, "zone": "example.net.", "tags": ["a", "b"], "notes": None,
                                    "nameserver_group": "Primary", "error": None})
         self.assertEqual((rows[1]["zone"], rows[1]["notes"], rows[1]["tags"]), ("xn--bcher-kva.de.", "x, y", None))
-        self.assertEqual([r["error"] is None for r in rows], [True, True, False, False, False, False])
+        self.assertEqual([r["error"] is None for r in rows], [True, True, False, True, False, False])
         self.assertIn("duplicate of line 2", rows[2]["error"])
         self.assertIn("columns", rows[5]["error"])
 

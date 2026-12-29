@@ -4,7 +4,7 @@ import logging
 from collections.abc import Callable
 from pathlib import Path
 
-from global_dns_observatory.settings import Settings
+from global_dns_observatory.settings import Settings, worker_concurrency
 from global_dns_observatory.storage.postgres import database as db
 from global_dns_observatory.storage.postgres.recurrence import feed_recurring
 from global_dns_observatory.storage.postgres.sweep import feed_sweeps, refresh_pending_sweep
@@ -16,10 +16,10 @@ READY_FILE = Path("/tmp/gdo-ready")
 
 
 def dispatch_cycle(dsn: str) -> None:
-    """Queue the next tasks of the active sweep, then grant at most one queued task to the worker."""
+    """Queue sweep and recurring tasks, then grant queued tasks up to the worker's concurrency."""
     feed_sweeps(dsn)
     feed_recurring(dsn)
-    db.schedule(dsn)
+    db.schedule(dsn, worker_concurrency())
 
 
 async def refresh_loop(dsn: str, fetch: Callable[[], TldList] = fetch_tld_list, interval: float = POLL_SECONDS) -> None:

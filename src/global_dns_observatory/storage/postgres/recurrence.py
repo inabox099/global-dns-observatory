@@ -10,6 +10,9 @@ from global_dns_observatory.storage.postgres import database as db
 from global_dns_observatory.sweep.targets import PRIMARY_TARGET, is_allowed_target
 
 
+BATCH = 500
+
+
 def feed_recurring(dsn: str, at: datetime | None = None) -> None:
     stamp = at or now()
     with db.connect(dsn) as c:
@@ -19,21 +22,19 @@ def feed_recurring(dsn: str, at: datetime | None = None) -> None:
             return
         rows = c.execute("SELECT t.*,n.canonical_name AS zone FROM gdo_admin.timer t "
                          "JOIN observatory.dns_name n USING(name_id) WHERE next_due_at<=%s "
-                         "ORDER BY next_due_at,name_id,probe_type LIMIT 8 FOR UPDATE OF t SKIP LOCKED", (stamp,)).fetchall()
+                         "ORDER BY next_due_at,name_id,probe_type LIMIT %s FOR UPDATE OF t SKIP LOCKED", (stamp, BATCH)).fetchall()
         if not rows:
             return
         c.execute("SELECT pg_advisory_xact_lock(830004)")
         live = "state IN ('queued','dispatched','running')"
-        counts = db.required(c.execute("SELECT count(*) AS total,count(*) FILTER (WHERE recurring) AS recurring "
-                                       "FROM observatory.probe_task WHERE " + live).fetchone())
         for r in rows:
             kind, target, due = r["probe_type"], r["zone"], r["next_due_at"]
             period = timedelta(minutes=r["interval_minutes"])
             next_due = due + (1 + (stamp-due)//period)*period
             c.execute("UPDATE gdo_admin.timer SET next_due_at=%s WHERE name_id=%s AND probe_type=%s",
                       (next_due, r["name_id"], kind))
-            if (stamp-due > timedelta(seconds=10) or not can_recur(kind) or not is_allowed_target(target, PRIMARY_TARGET)
-                    or counts["total"] >= db.OUTSTANDING_LIMIT - 1 or counts["recurring"] >= 4):
+            # Overdue timers (after a pause or outage) run once, then continue on their period.
+            if not can_recur(kind) or not is_allowed_target(target, PRIMARY_TARGET):
                 continue
             if not c.execute("SELECT 1 FROM observatory.manual_entry WHERE name_id=%s AND withdrawn_revision_id IS NULL",
                              (r["name_id"],)).fetchone():
@@ -63,11 +64,9 @@ def feed_recurring(dsn: str, at: datetime | None = None) -> None:
                     except PolicyDenied:
                         continue
                 scopes, keys = [scope], [key]
-            if not scopes or counts["total"] + len(scopes) > db.OUTSTANDING_LIMIT - 1:
+            if not scopes:
                 continue
             for scope, request_key in zip(scopes, keys):
                 task = db.submit_in_transaction(c, target, request_key, kind, scope, recurring=True)
                 c.execute("UPDATE gdo_admin.timer SET last_task_id=%s WHERE name_id=%s AND probe_type=%s",
                           (task, r["name_id"], kind))
-                counts["recurring"] += 1
-                counts["total"] += 1

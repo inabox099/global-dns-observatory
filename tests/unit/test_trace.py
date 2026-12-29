@@ -9,6 +9,7 @@ import dns.rrset
 
 from global_dns_observatory.contracts.models import resolved_scope, scope_key
 from global_dns_observatory.probes.dns_trace.adapter import Adapter
+from global_dns_observatory.probes.dns_trace.referral_cache import ReferralCache, configure, shared_cache
 from global_dns_observatory.probes.dns_trace.trace import Trace
 from tests.fixtures.dns.scripted import ROOT, ScriptAdapter, delegation_world
 from tests.fixtures.dns.server import FixtureDNS
@@ -44,7 +45,8 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(result.completeness, "complete", result.reason)
         self.assertEqual({r.value for r in result.records if r.role == "parent_ns"}, {"ns1.fixture.", "ns2.fixture."})
         self.assertEqual({r.value for r in result.records if r.role == "glue"}, {"127.0.0.1", "2001:db8::2"})
-        self.assertEqual(result.attempt_count, 4)
+        # Without address-range limits the documentation-range glue is server-checked as well.
+        self.assertEqual(result.attempt_count, 5)
 
     def test_budget_is_explicit_partial_result(self) -> None:
         result = Trace(Adapter(time.monotonic() - 1), ["198.41.0.4"]).run("example.com.")
@@ -68,6 +70,57 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(attempt.transport, "tcp")
         self.assertEqual(len(adapter.attempts), 4)
         self.assertIsNotNone(attempt.parent_measurement_id)
+
+    def test_unresponsive_address_is_not_asked_again_in_the_same_trace(self):
+        def respond(query, endpoint, transport):
+            if endpoint == "8.8.8.8":
+                return None
+            response = dns.message.make_response(query)
+            response.flags |= dns.flags.AA
+            return response
+        adapter = ScriptAdapter(respond)
+        trace = Trace(adapter, [])
+        trace.ask("fixture.", "NS", ["8.8.8.8", "9.9.9.9"], "main")
+        self.assertEqual([a.endpoint for a in adapter.attempts], ["8.8.8.8", "8.8.8.8", "9.9.9.9"])
+        trace.ask("ns1.fixture.", "A", ["8.8.8.8", "9.9.9.9"], "address:ns1.fixture.")
+        self.assertEqual([a.endpoint for a in adapter.attempts][3:], ["9.9.9.9"])
+        with self.assertRaisesRegex(Exception, "no_responding_authority"):
+            trace.ask("other.", "NS", ["8.8.8.8"], "main")
+        self.assertEqual(len(adapter.attempts), 4)
+        # A fresh trace probes it again.
+        Trace(adapter, []).ask("fixture.", "NS", ["8.8.8.8", "9.9.9.9"], "main")
+        self.assertEqual(len(adapter.attempts), 7)
+
+    def test_server_that_answered_is_not_marked_unresponsive(self):
+        def respond(query, endpoint, transport):
+            if query.question[0].name.to_text() == "silent.":
+                return None
+            response = dns.message.make_response(query)
+            response.flags |= dns.flags.AA
+            return response
+        adapter = ScriptAdapter(respond)
+        trace = Trace(adapter, [])
+        trace.ask("fixture.", "NS", ["8.8.8.8"], "main")
+        with self.assertRaisesRegex(Exception, "no_responding_authority"):
+            trace.ask("silent.", "NS", ["8.8.8.8"], "main")
+        trace.ask("fixture.", "SOA", ["8.8.8.8"], "main")
+        self.assertEqual(len(adapter.attempts), 4)
+
+    def test_silence_to_aaaa_only_skips_later_aaaa_queries(self):
+        def respond(query, endpoint, transport):
+            if query.question[0].rdtype == 28:
+                return None
+            response = dns.message.make_response(query)
+            response.flags |= dns.flags.AA
+            return response
+        adapter = ScriptAdapter(respond)
+        trace = Trace(adapter, [])
+        with self.assertRaisesRegex(Exception, "no_responding_authority"):
+            trace.ask("ns.fixture.", "AAAA", ["8.8.8.8"], "address:ns.fixture.")
+        trace.ask("ns.fixture.", "A", ["8.8.8.8"], "address:ns.fixture.")
+        with self.assertRaisesRegex(Exception, "no_responding_authority"):
+            trace.ask("ns2.fixture.", "AAAA", ["8.8.8.8"], "address:ns2.fixture.")
+        self.assertEqual(len(adapter.attempts), 3)
 
     def test_missing_glue_resolves_alternative_and_preserves_additional(self):
         def respond(query, endpoint, transport):
@@ -136,7 +189,7 @@ class TraceTests(unittest.TestCase):
         adapter = ScriptAdapter(respond)
         result = Trace(adapter, ["198.41.0.4"]).run("fixture.")
         self.assertEqual((result.completeness, result.reason), ("partial", "no_usable_address"))
-        self.assertEqual(result.address_outcomes["ns.fixture."], "failed:address_dependency_loop_or_depth")
+        self.assertEqual(result.address_outcomes["ns.fixture."], "failed:address_dependency_loop")
         # Bounded by the chain check, not by the query budget: every attempt is a referral from the root.
         self.assertLess(result.attempt_count, 16)
         self.assertEqual({a.endpoint for a in adapter.attempts}, {"198.41.0.4"})
@@ -214,5 +267,89 @@ class CompletionTests(unittest.TestCase):
         trace = Trace(ScriptAdapter(delegation_world), [ROOT], ["v4"])
         self.assertTrue(trace.usable("9.9.9.9"))
         self.assertFalse(trace.usable("2620:fe::fe"))
-        self.assertFalse(trace.usable("10.0.0.1"))
+        self.assertTrue(trace.usable("10.0.0.1"))
+        self.assertFalse(trace.usable("224.0.0.1"))
         self.assertTrue(Trace(ScriptAdapter(delegation_world), [ROOT]).usable("2620:fe::fe"))
+
+
+class ReferralCacheTests(unittest.TestCase):
+    def test_second_trace_reuses_root_referrals_but_not_the_targets_delegation(self):
+        cache = ReferralCache()
+        first = ScriptAdapter(delegation_world)
+        Trace(first, [ROOT], ["v4"], cache).run("fixture.")
+        second = ScriptAdapter(delegation_world)
+        result = Trace(second, [ROOT], ["v4"], cache).run("fixture.")
+        self.assertEqual(result.completeness, "complete", result.reason)
+        self.assertLess(len(second.attempts), len(first.attempts))
+        branches = [(a.branch, a.endpoint) for a in second.attempts]
+        self.assertNotIn("bootstrap", [b for b, _ in branches])
+        # The target's own referral and glue are still observed live at the root.
+        self.assertIn(("main/0", ROOT), branches)
+        self.assertTrue(any(r.role == "parent_ns" and r.zone == "fixture." for r in result.records))
+        self.assertFalse(any(e == ROOT and b.startswith("address:ns.provider.") for b, e in branches))
+        self.assertEqual(result.address_outcomes["ns.provider."], "resolved")
+
+    def test_tracing_the_root_always_bootstraps(self):
+        cache = ReferralCache()
+        cache.verify_root(300)
+        adapter = ScriptAdapter(delegation_world)
+        Trace(adapter, [ROOT], ["v4"], cache).bootstrap(".")
+        self.assertEqual([a.branch for a in adapter.attempts], ["bootstrap"])
+
+    def test_only_root_and_address_tld_hops_are_cacheable(self):
+        trace = Trace(ScriptAdapter(delegation_world), [ROOT], ["v4"], ReferralCache())
+        self.assertTrue(trace.cacheable(".", "main"))
+        self.assertTrue(trace.cacheable("com.", "address:ns.example.com."))
+        self.assertFalse(trace.cacheable("com.", "main"))
+        self.assertFalse(trace.cacheable("example.com.", "address:ns.example.com."))
+        self.assertFalse(Trace(ScriptAdapter(delegation_world), [ROOT]).cacheable(".", "main"))
+
+    def test_unresponsive_cached_referral_is_dropped_and_walked_live(self):
+        cache = ReferralCache()
+        cache.put(".", "provider.", ["ns.provider."], ["9.9.9.99"], 300)
+        adapter = ScriptAdapter(delegation_world)
+        trace = Trace(adapter, [ROOT], ["v4"], cache)
+        self.assertIn("9.9.9.2", trace.addresses("ns.provider.", "address:ns.provider.", 1))
+        self.assertIn(("address:ns.provider./0", ROOT), [(a.branch, a.endpoint) for a in adapter.attempts])
+        self.assertEqual(cache.get(".", "ns.provider.").endpoints, ("9.9.9.2",))
+
+    def test_entries_expire_at_the_shorter_of_ttl_and_cap(self):
+        clock = [0.0]
+        cache = ReferralCache(3600, clock=lambda: clock[0])
+        cache.put(".", "short.", ["ns.short."], ["9.9.9.1"], 300)
+        cache.put(".", "long.", ["ns.long."], ["9.9.9.2"], 172800)
+        clock[0] = 301
+        self.assertIsNone(cache.get(".", "www.short."))
+        self.assertIsNotNone(cache.get(".", "www.long."))
+        clock[0] = 3601
+        self.assertIsNone(cache.get(".", "www.long."))
+
+    def test_deepest_cached_cut_below_the_parent_wins(self):
+        cache = ReferralCache()
+        cache.put("com.", "example.com.", ["ns.example.com."], ["9.9.9.1"], 300)
+        cache.put(".", "com.", ["a.gtld."], ["9.9.9.2"], 300)
+        self.assertEqual(cache.get(".", "ns.example.com.").cut, "com.")
+        self.assertEqual(cache.get("com.", "ns.example.com.").cut, "example.com.")
+        self.assertIsNone(cache.get("com.", "com."))
+
+    def test_never_expiring_cache_ignores_ttl(self):
+        clock = [0.0]
+        cache = ReferralCache(-1, clock=lambda: clock[0])
+        cache.put(".", "short.", ["ns.short."], ["9.9.9.1"], 1)
+        cache.verify_root(1)
+        clock[0] = 10 ** 9
+        self.assertIsNotNone(cache.get(".", "www.short."))
+        self.assertTrue(cache.root_verified())
+
+    def test_configure_maps_operator_setting(self):
+        self.assertIsNone(configure(0))
+        self.assertIsNone(configure(None))
+        hourly = configure(3600)
+        self.assertIs(configure(3600), hourly)
+        forever = configure(-1)
+        self.assertIsNot(forever, hourly)
+        self.assertIs(shared_cache(), forever)
+        self.assertIsNone(configure(0))
+        self.assertIsNone(shared_cache())
+        with self.assertRaises(ValueError):
+            ReferralCache(-2)

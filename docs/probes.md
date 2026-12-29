@@ -96,7 +96,7 @@ A host that has glue in any referral of the same trace is not re-resolved. Every
 - `failed:<reason>`;
 - `skipped:<reason>`, where the reason is `depth_limit`, `deadline`, `query_budget` or `aborted`.
 
-Lookups are never cached, not even within a trace: each address family of each host is a separate live walk from the root (A and AAAA run concurrently), and delegation walks never resume from a referral seen earlier. Identical evidence re-observed this way is recorded once. Lookups share the trace's query budget and deadline. They run after the main result is settled, so exhausting the budget during completion never discards delegation evidence.
+Answers are never cached: each address family of each host is a separate walk (A and AAAA run concurrently), and identical evidence re-observed this way is recorded once. Only root and TLD referrals may be reused, through a per-process **referral cache** whose lifetime the operator sets in the [admin console](admin.md#root-and-tld-referral-cache) (`-1` never expires, `0` disables it, otherwise a cap in seconds; default 3600). With the cache on, every walk reuses cached root referrals, and nameserver address walks also reuse cached TLD referrals. Entries last for the record TTL or the configured cap, whichever is shorter; with `-1` they never expire. The root bootstrap SOA is re-queried only once per cache lifetime, except when tracing the root itself. A walk always queries live for the traced name's own delegation and glue, and main-path TLD referrals are never taken from the cache. A cached hop sends no query and records no evidence. If no cached server answers, the entry is dropped and the walk repeats live from the root. The scheduler stamps the setting onto each `dns_trace` task. Workers apply it per task, and a change starts an empty cache. Lookups share the trace's query budget and deadline. They run after the main result is settled, so exhausting the budget during completion never discards delegation evidence.
 
 The worker detects which IP families the site can reach at start-up and reports them as `ip_versions`. Addresses in other families are not queried, but AAAA records are still collected over IPv4.
 
@@ -138,7 +138,7 @@ Controlled DNS fixtures must cover:
 - Partial results preserved without destructive inventory changes.
 - Candidate name without a zone row, root bootstrap versus verified root evidence, wildcard/missing SOA, and a complete parent delegation followed by failed child checks.
 - Address completion of glueless hosts in every crossed delegation:
-  - an independent live lookup from the root per host and address family, with identical evidence recorded once;
+  - an independent lookup per host and address family that may reuse only cached root/TLD referrals, with identical evidence recorded once;
   - NXDOMAIN/NODATA outcomes;
   - depth-limited hosts;
   - IP-family filtering;

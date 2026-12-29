@@ -24,9 +24,10 @@ class SchedulerWiringTests(unittest.IsolatedAsyncioTestCase):
         calls = []
         with mock.patch.object(scheduler, "feed_sweeps", lambda dsn: calls.append(("feed", dsn))), \
                 mock.patch.object(scheduler, "feed_recurring", lambda dsn: calls.append(("recurring", dsn))), \
-                mock.patch.object(scheduler.db, "schedule", lambda dsn: calls.append(("schedule", dsn))):
+                mock.patch.object(scheduler.db, "schedule", lambda dsn, n: calls.append(("schedule", dsn, n))), \
+                mock.patch.dict("os.environ", {"GDO_WORKER_CONCURRENCY": "3"}):
             scheduler.dispatch_cycle("dsn")
-        self.assertEqual(calls, [("feed", "dsn"), ("recurring", "dsn"), ("schedule", "dsn")])
+        self.assertEqual(calls, [("feed", "dsn"), ("recurring", "dsn"), ("schedule", "dsn", 3)])
 
     async def test_run_registers_the_list_refresh_and_the_dispatch_loops(self):
         seen = {}

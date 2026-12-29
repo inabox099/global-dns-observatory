@@ -1,4 +1,5 @@
 import json
+import math
 import sys
 import threading
 import unittest
@@ -91,7 +92,7 @@ class CollectorTests(unittest.TestCase):
             payload = collector.collect_registration("WWW.EXAMPLE.NET")
             lookup.assert_called_once_with("www.example.net.")
             self.assertEqual(payload["result"]["lookup_subject"], "www.example.net.")
-            for name in (".", "localhost.", "1.0.0.127.in-addr.arpa."):
+            for name in (".", "a..b.", "bad\\name."):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     collector.collect_registration(name)
             self.assertEqual(lookup.call_count, 1)
@@ -161,19 +162,19 @@ class CollectorTests(unittest.TestCase):
             if endpoint == ROOT:
                 reply.flags |= dns.flags.AA
                 if query.question[0].rdtype == 1:
-                    reply.answer.append(dns.rrset.from_text("ns.fixture.", 5, "IN", "A", "127.0.0.1",
-                        "224.1.1.1", "9.9.9.1", "9.9.9.2", "9.9.9.3", "9.9.9.4"))
+                    reply.answer.append(dns.rrset.from_text("ns.fixture.", 5, "IN", "A", "224.1.1.1",
+                        "9.9.9.1", "9.9.9.2", "9.9.9.3", "9.9.9.4"))
             return reply
         self.answer = respond
         data = collector.collect("nameserver", "ns.fixture.")
         self.assertEqual(len(data["attempts"]), 3)
         self.assertTrue(all(a["endpoint"].startswith("9.9.9.") for a in data["attempts"]))
 
-    def test_excluded_glued_referral_never_followed(self):
+    def test_malformed_glued_referral_never_followed(self):
         def respond(query, endpoint, transport):
             reply = dns.message.make_response(query)
-            reply.authority.append(dns.rrset.from_text("fixture.", 5, "IN", "NS", "ns.LOCAL."))
-            reply.additional.append(dns.rrset.from_text("ns.local.", 5, "IN", "A", "9.9.9.2"))
+            reply.authority.append(dns.rrset.from_text("fixture.", 5, "IN", "NS", "ns_x.fixture."))
+            reply.additional.append(dns.rrset.from_text("ns_x.fixture.", 5, "IN", "A", "9.9.9.2"))
             return reply
         self.answer = respond
         data = collector.collect("nameserver", "ns.fixture.")
@@ -181,17 +182,12 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(data["result"]["completeness"], "partial")
         self.assertEqual(data["attempts"], [])
 
-    def test_shared_budget_including_direct_samples(self):
-        # Two families of two live hops each, then the first direct sample exhausts the budget.
-        with patch.object(collector, "_QUERY_LIMIT", 5):
-            data = collector.collect("nameserver", "ns.provider.")
-        self.assertEqual(len(self.sent), 5)
-        self.assertEqual(data["result"]["reason"], "query_budget")
-        self.assertEqual(len(data["attempts"]), 1)
-        with patch.object(collector, "_SECONDS", 0):
-            data = collector.collect("nameserver", "ns.provider.")
-        self.assertEqual(data["result"]["reason"], "deadline")
-        self.assertEqual(data["result"]["attempt_count"], 0)
+    def test_discovery_has_no_query_or_time_cap(self):
+        adapter = collector.PublicAdapter()
+        self.assertEqual((adapter.limit, adapter.deadline), (None, math.inf))
+        data = collector.collect("nameserver", "ns.provider.")
+        self.assertEqual(data["result"]["completeness"], "complete")
+        self.assertEqual(len(data["attempts"]), collector._SAMPLE_LIMIT)
 
     def test_record_budget_keeps_whole_rrsets_and_reports_partial(self):
         with patch.object(collector, "_RECORD_LIMIT", 1):
@@ -213,10 +209,11 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual({a["endpoint"] for a in data["attempts"]}, {"9.9.9.2", "9.9.9.5"})
 
     def test_public_policy_at_admission_and_send(self):
-        for name in ("@", "name.test", "n.Alt", r"lo\099al.", "http://host", "*.net",
-                     "ns.home.arpa.", "2001:4860::1", "127.0.0.1", "1.10.in-addr.arpa.", "f.ip6.arpa."):
+        for name in ("@", r"lo\099al.", "http://host", "*.net", "2001:4860::1", "127.0.0.1", "a..b"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 collector.collect("zone", name)
+        for name in ("name.test", "n.Alt", "ns.home.arpa.", "1.10.in-addr.arpa.", "f.ip6.arpa."):
+            self.assertEqual(public_name(name), name.lower().rstrip(".") + ".")
         self.assertEqual(public_name("Notlocal.NET"), "notlocal.net.")
         self.assertEqual(public_name("."), ".")
         self.assertEqual(public_name("8.8.in-addr.arpa"), "8.8.in-addr.arpa.")
@@ -225,12 +222,12 @@ class CollectorTests(unittest.TestCase):
                 collector.collect(kind, name)
         adapter = collector.PublicAdapter()
         adapter.fixture_endpoint = ("127.0.0.1", 5555)
-        for ip in ("127.0.0.1", "0.0.0.0", "224.0.0.1", "100.64.0.2", "192.0.2.1",
-                   "::ffff:9.9.9.9", "64:ff9b::a00:1", "2002:7f00:1::", "ff0e::1",
-                   "2001:4860::1%lo", "fec0::1", "ns.provider."):
-            with self.subTest(ip=ip), self.assertRaisesRegex(BudgetExceeded, "unsafe_endpoint"):
+        for ip in ("0.0.0.0", "224.0.0.1", "ff0e::1", "2001:4860::1%lo", "ns.provider."):
+            with self.subTest(ip=ip), self.assertRaisesRegex(BudgetExceeded, "non_unicast_endpoint"):
                 adapter.query("net.", "SOA", ip, "test")
-        for name, kind, rd in (("x.local", "SOA", False), ("net.", "AXFR", False), ("net.", "NS", True)):
+        for ip in ("127.0.0.1", "10.0.0.1", "100.64.0.2", "192.0.2.1", "fec0::1"):
+            self.assertEqual(adapter.destination_port(ip), 53)
+        for name, kind, rd in (("x..local", "SOA", False), ("net.", "AXFR", False), ("net.", "NS", True)):
             with self.assertRaises(BudgetExceeded):
                 adapter.query(name, kind, ROOT, "test", recursion_desired=rd)
         self.assertEqual(adapter.destination_port(ROOT), 53)

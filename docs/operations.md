@@ -25,8 +25,8 @@ expires. Invalid input returns 2. Operational errors are not DNS negatives.
 
 ## IANA TLD sweeps
 
-The shipped operator scope is `example.com.` and `example.<tld>.` for a single-label
-TLD. A sweep traces and performs an RDAP lookup for `example.<tld>.` for every TLD
+The operator scope is any well-formed DNS name except the root (special-use and
+private names included); the sweep label is `example`. A sweep traces and performs an RDAP lookup for `example.<tld>.` for every TLD
 in [IANA's list](https://data.iana.org/TLD/tlds-alpha-by-domain.txt). The
 scheduler needs outbound HTTPS to `data.iana.org` to fetch the list.
 
@@ -44,7 +44,7 @@ observatory tld-list show      # latest stored IANA version
 ```
 
 Run these through the `cli` service as shown in the quickstart. Choose one `sweep start`
-variant; optionally add `--trace-allowance 64` and `--window 4` (the defaults).
+variant; optionally add `--trace-allowance N` (unlimited by default) and `--window 4` (the default).
 
 - `sweep start` only records a **pending** sweep; it makes no network call. The
   **scheduler** then fetches the latest list, stores it in PostgreSQL
@@ -77,9 +77,8 @@ variant; optionally add `--trace-allowance 64` and `--window 4` (the defaults).
   `nonexistent` are findings; `undetermined` is **not** proof of absence.
 - A TLD with no `<label>.` name is recorded as `nonexistent`; the sweep never
   retraces a zone it has already completed.
-- The sweep shares the 10,000-attempt/day budget with everything else (see
-  [Operation and recovery](#operation-and-recovery)), so a full sweep of ~1,400
-  TLDs can span several UTC days. It resumes automatically after the budget resets.
+- There is no daily attempt budget; sweep throughput is bounded by the worker
+  concurrency (see [Operation and recovery](#operation-and-recovery)).
 - The IANA RDAP bootstrap file is cached in each worker process for one hour and
   reused across lookups; results record `bootstrap_cached`,
   `bootstrap_sha256` and `bootstrap_fetched_at`. The sweep does not add
@@ -88,7 +87,7 @@ variant; optionally add `--trace-allowance 64` and `--window 4` (the defaults).
 
 ## Opt-in nameserver policy probes
 
-The tracked zones are `example.com.` and the swept `example.<tld>.` names. Tracking a
+Tracked zones include inventoried, swept and automatically discovered zones. Tracking a
 nameserver does
 **not** authorize rate-limit or record testing. Enable those checks only for
 endpoints you own or have explicit authorization to test. RDAP is an opt-in
@@ -324,26 +323,49 @@ Open <http://localhost:3000/d/gdo-nameservers> for the nameserver view. Set
   latest serial.
 - Addresses of an IP family the site cannot reach are listed but not queried.
 
+## Response-apex discovery
+
+The `discovery` service automatically inventories zone apexes that observatory and Explorer responses prove and that are not yet known zones ([rules](discovery.md#response-apex-discovery-response_apex-version-1)). There is no approval step and no daily cap: each new zone gets a daily `dns_trace` in the **Discovered zones** group and a daily Explorer trace. The Explorer worker schedules up to `GDO_EXPLORER_DISCOVERED_WINDOW` (default 200) due discovered zones per cycle, each re-traced every `GDO_EXPLORER_DISCOVERED_INTERVAL` (default `24 hours`). The service logs queue depth, the age of the oldest pending response and outcome counts every minute. To stop core inventory additions, disable the `discovery:response_apex` inventory source.
+
+List the newest discovered zones and their evidence:
+
+```sh
+podman-compose exec postgres psql -U observatory -d observatory -c "
+SELECT n.canonical_name, c.state, o.source_mode, o.basis, o.first_subject, o.sightings, o.last_seen_at
+FROM observatory.candidate_observation o
+JOIN observatory.zone_candidate c USING (candidate_id)
+JOIN observatory.dns_name n USING (name_id)
+ORDER BY o.first_seen_at DESC LIMIT 50"
+```
+
+Rows with outcome `failed` record their last database error in `last_error`.
+
 ## Operation and recovery
 
-The scheduler permits one active trace, 100 outstanding requests, 128 attempts
-per execution, 120 seconds per grant, two seconds per attempt, and at most one
-endpoint retry. Limits include 5 sends/second globally, 1 send/second per IP,
-32 referral hops and 8 nested address dependencies. Non-public destinations
-are rejected in production. Test-only adapters can allow a specific local fixture.
+Compose runs `GDO_WORKER_REPLICAS` (default 2) core workers and
+`GDO_INGESTION_REPLICAS` (default 2) ingestion consumers. The workers share the
+`gdo.tasks` queue, and each one heartbeats under its own startup ID. The scheduler
+keeps up to `GDO_WORKER_CONCURRENCY` (default 16) tasks dispatched or running per
+live worker, and each worker runs that many concurrently. A grant is addressed to
+the least-loaded worker for accounting, but whichever worker receives it runs it
+and takes it over when it starts. There is no outstanding
+request limit and no daily attempt budget. A trace has no attempt, time,
+referral-hop or dependency-depth cap and sends are not paced; each attempt waits
+two seconds and is retried at most once per endpoint. A running trace expires only
+when its worker stops heartbeating for 60 seconds. Every unicast destination,
+private and reserved ranges included, may be queried; only multicast, unspecified
+and zone-scoped addresses are refused.
 
-Each dispatch reserves an allowance against 10,000/day (128 attempts for a
-regular trace, `--trace-allowance` (default 64) for a sweep trace, 12 for RDAP and
-4096 for a rate experiment). When a result is accepted, the reservation is
-lowered to the attempts that execution actually used, so a trace that finished
-in 9 queries is charged 9. An execution that never reports a result, or whose
-usage cannot be proven, keeps its full reservation. Grants expire at UTC midnight
-at the latest. An interrupted grant gets at most
+Each dispatch records an attempt allowance (none for a trace unless the sweep
+was started with `--trace-allowance`, 12 for RDAP and 4096 for a rate
+experiment). When a result is accepted, the charge is lowered to the
+attempts that execution actually used, so a trace that finished in 9 queries is
+charged 9; the daily total is reported, not enforced. An interrupted grant gets at most
 one replacement execution under the same run ID; terminal DNS results are never
 automatically rerun. Expired tasks remain visible.
 
-Worker startup IDs and in-process grant consumption prevent redelivery from
-starting duplicate network work. The worker has broker credentials only.
+Grant expiry and in-process grant consumption prevent redelivery from starting
+duplicate network work. The worker has broker credentials only.
 Runtime PostgreSQL and ClickHouse exporter users are separate from migration
 owners and read-only Grafana users.
 

@@ -33,6 +33,111 @@ Run `GET /api/v1/history?kind=zone&name=...` to find previous run IDs and pass
 
 ## Views
 
+### Inventory-wide views
+
+Open **Statistics** for counts and DNSSEC and IPv6 coverage across all public
+zones observed by the observatory. It ranks zones by total descendants and
+direct child zones, and nameservers by the number of distinct observed zones
+that list them. Health coverage includes only zones with a score from the
+current checker version. Evidence freshness is based on the newest retained
+zone or nameserver evidence: under one day, under seven days, under 30 days,
+or older; zones inferred only as a parent have unknown freshness. The
+single-nameserver list includes zones with one distinct listed server when at
+least one of their parent or child NS listings is complete and valid. The
+DNSSEC failures list includes stored `bogus` and `indeterminate` verdicts.
+These figures describe the observatory's dataset, not the entire DNS.
+
+Open **Zone Map** to browse the same zones as a network. Links are based on
+recorded referrals, not guessed from names. A link's weight is the number of
+observed descendants below its child, excluding the child itself. A leaf has
+weight zero. Hidden zones still count. The map defaults to three DNS labels;
+increase the label limit for deeper zones, or select a node and focus its
+branch to browse children outside the display budget. Cytoscape lays out the
+visible graph; toggling overlays recolors it without rerunning the layout or
+reloading the graph. Use **Delegations**, **DNSSEC**, **IPv6**, **Health** or
+**Freshness** to color nodes by their own state. Edges keep their descendant
+weight and, for evidence overlays, are colored by the good-state share in the
+child's subtree: secure among validated DNSSEC results, IPv6-present among
+known IPv6 results, good/fair among scored health results, or fresh/recent
+among zones with known freshness. Grey means there is no conclusive evidence
+in that subtree. Hover an edge to see the per-state counts. Select a row in
+the accessible zone table or click a node to inspect its state, subtree
+breakdown, and **Recorded relationships** below the map. This panel shows
+the recorded delegating parent and the nameservers listed by the parent,
+child apex, or both, with each listing's source, time and completeness. It
+uses the same evidence selection as Statistics (complete listings preferred,
+then most recent). A listed server is not necessarily authoritative. Select
+a nameserver to open its matching relationship list in Explorer. Use the zoom
+controls or mouse wheel, drag to pan, arrow keys with the map focused, or
+Fit map to reset the viewport.
+
+DNSSEC uses stored zone-targeted validator results. IPv6 means at least one
+listed nameserver resolved to a terminal AAAA address, including when a
+recorded alias chain leads there. Glue and probe reachability do not count.
+Incomplete evidence stays unknown; older observations may lack the evidence
+needed for a conclusive negative. Health uses the latest stored score for the
+current checker version; zones without that score are unknown. Freshness
+thresholds are measured when the view is requested, using retained evidence
+timestamps. Both views read stored data and never send DNS probes. They do not
+expose managed-zone memberships or import metadata.
+The public read endpoints are `/api/v1/analytics/summary`,
+`/api/v1/analytics/graph`, and `/api/v1/analytics/relationships?zone=<zone>`.
+The relationship endpoint accepts `limit` (1–100) and `offset` for pagination.
+
+### Relationship Network
+
+Open **Relationship Network** for an inventory-wide graph, starting with the
+DNS root where it was observed. Zones are circles; nameserver hostnames are
+diamonds. The graph has three types of arrows:
+
+- **Zone delegation:** referring parent zone → delegated zone.
+- **Parent NS listing:** delegated zone → nameserver listed in its referral.
+  Select the arrow to see which parent supplied the listing.
+- **Child-apex NS listing:** nameserver → zone whose apex lists it.
+
+The network uses retained public observations and the same per-zone listing
+selection as Statistics, not a union of superseded runs. It shows detached
+zones without inventing referrals. Address records and verification of
+authoritative service are not part of this network.
+
+By default, the overview and zone views group identical nonempty **child-apex
+NS sets**. Choose **Grouping source** to instead group by parent referral NS
+sets, or use child-apex sets with parent referral fallback for zones without a
+child-apex listing. Sets remain exact: other relationship edges connect to a
+group only when their full nameserver set matches. An **Extends set** arrow goes from a smaller set to an immediate
+strict superset; select the arrow to see the added nameservers. Hover over or
+select a set to see its members. Parent referrals remain parent-listing edges;
+they connect to a set only when their observed members match exactly.
+Turn off grouping to see individual nameservers. A nameserver deep link always
+opens the ungrouped graph so its original direct relationships stay visible.
+Set equality and inclusion compare listed members only, not verified hosting.
+
+**Open in network** and **Network** links in Explorer, Zone Map, and DNS lookup
+open a node and its direct neighbors, not the whole graph. In Lookup, these
+links appear beside IN NS results and known zones or authoritative targets.
+The originating zone, when supplied, highlights its recorded links to the
+nameserver. Click another node and choose **Explore**, or follow a
+node link in the accessible **Visible nodes** or **Visible relationships**
+tables. **Number of hops** lets you choose 1–6 hops from the focused node,
+or from the DNS root in the overview. The chosen value stays in effect when
+you search for or follow another node within the network. **All observed**
+also includes detached observations. Choose **Force-directed (scattered)**
+or **Orbit (circular)** under **Layout algorithm**. Both center the overview
+on the DNS root when it is on the page, or center a focused view on its
+selected node. Zone labels remain enabled at every depth. Larger results
+are paginated.
+Viewing the network does not start
+discovery or publish Lookup results as topology evidence.
+
+The public read endpoint is `/api/v1/analytics/relationship-network`. Pass
+`kind=zone|nameserver` and `name` for one hop; `zone` is optional context
+for a nameserver. Use `depth` (1–6) to expand, `grouped=true` for the
+set view (overview or zone focus), and `group_source=child|referral|fallback`
+to select which listing source forms the sets. `offset` and `limit` (1–500)
+page large results.
+
+### Zone and nameserver views
+
 A zone opens on these tabs:
 
 | Tab | Shows |
@@ -69,6 +174,12 @@ and column selection still works for the current view.
 Existing list filters use one case-insensitive text search instead of dropdowns
 or multi-select chips. Searches include hidden-column values. The relationship
 list in **Delegation graph** searches relationship types, names and addresses.
+Nameserver links in **Lookup** and in Explorer's zone and delegation views open
+the nameserver's **Delegation graph** with its **Relationship list** expanded.
+When the link identifies a zone or listing type, the list focuses on matching
+records; select **Show all relationships** to remove that restriction. Explorer
+links preserve the snapshot run, while Lookup uses the latest stored snapshot.
+If none exists, use **Discover now**; following the link does not start discovery.
 The public **Zone / Nameserver** selector, organization chooser and action/form
 selectors remain: they select context or configure an action, not search filters.
 
@@ -345,7 +456,8 @@ raw answers, like `dig`, for one name or many at once. It needs no account.
    | Source | Asks |
    |------|------|
    | Public resolvers | Pick individual resolvers or use **Select all public resolvers**. |
-   | Authoritative | Every nameserver of the name's zone, found by a fresh walk from the root for each name. |
+   | Iterative | Every nameserver of the name's zone, found by a fresh walk from the root for each name: the parent's delegation NS plus the zone's own apex NS. |
+   | Authoritative | Only the nameservers in the zone's own apex NS RRset, found by the same walk; a zone whose apex NS cannot be read reports `no_zone_ns`. |
    | Parent zone | The parent zone's nameservers, which serve the delegation NS, DS and glue. |
    | Custom nameservers | Up to 64 public IP addresses or host names that you enter. |
 
@@ -354,14 +466,14 @@ raw answers, like `dig`, for one name or many at once. It needs no account.
    outside to close the help. Options include RD, CD and AD flags; EDNS with
    DNSSEC OK, NSID, cookie, client subnet and buffer size; TCP only; timeout (1–10 s) and retries
    (0–3); IPv4, IPv6 or both; **Show trace** lists every step of the walk from
-   the root (authoritative and parent sources); **First server only** asks
+   the root (iterative, authoritative and parent sources); **First server only** asks
    the first server in each selected source;
    **Every address** asks each IPv4 and IPv6 address of a server instead of
    the first usable one. A truncated UDP answer is retried over TCP.
 
 **Look up** (or Ctrl+Enter) queues the request and opens its result at a
-shareable link (`#view=lookup&id=…`). Invalid lines (bad syntax, private
-addresses, special-use names such as `.example` or `.local`) are listed with
+shareable link (`#view=lookup&id=…`). Invalid lines (bad syntax, multicast or
+unspecified addresses) are listed with
 their line number and reason; the rest still run, and **Remove listed lines
 from the form** deletes them from the box. A request with no valid line
 returns `422`. An identical request that is still running is joined instead
@@ -402,8 +514,9 @@ The same API is available under `/api/v1/lookup/options`, `POST /api/v1/lookups`
 `/export?format=csv|json` and `/cancel`; see the
 [API reference](http://127.0.0.1:8081/api/docs).
 To combine sources in one API request, set `servers.mode` to `selected` and
-provide `resolver_ids`, `authoritative`, `parent`, or `custom` as needed.
-Existing single-mode requests and their saved results remain supported.
+provide `resolver_ids`, `iterative`, `authoritative`, `parent`, or `custom` as needed.
+Existing single-mode requests and their saved results remain supported; lookups
+saved before the `iterative` mode existed show their walked servers as Iterative.
 
 ## Accounts and managed zones
 
@@ -557,6 +670,7 @@ docker compose -p gdo-mvp exec -it explorer \
 ```
 
 Upgrading applies migrations `0019_explorer_accounts.sql` and `0020_explorer_bulk_discovery.sql`; rerun explorer provisioning afterwards so the API role may call `enqueue_managed`.
+`0023_response_discovery.sql` adds `enqueue_discovery`; rerun explorer provisioning (the `migrate` service does this) so the worker role may call it. Until then the worker logs a warning per job and keeps storing runs.
 `0021_explorer_lookup.sql` adds DNS lookups and the public resolver list; the
 `migrate` service provisions the explorer roles again when
 `GDO_EXPLORER_DB_PASSWORD` is set, so run it and then restart `explorer` and
@@ -572,27 +686,50 @@ Reads use PostgreSQL projections over published explorer results and accepted
 operator DNS traces (including their retained direct measurements). No access
 to raw wire captures, policy results or admin routes is granted. New explorer
 runs use a separate durable PostgreSQL queue and do not create inventory,
-recurring probes, sweeps, transfers or rate experiments. The HTTP role may
+recurring probes, sweeps, transfers or rate experiments. The worker role may
+only append bounded response summaries to the observatory's
+[response-apex discovery](discovery.md#response-apex-discovery-response_apex-version-1)
+queue through `gdo_explorer.enqueue_discovery`; zones they prove are
+inventoried automatically and re-traced daily (see `discovery-auto` below).
+Resolver responses are not sent to that queue. Separately, every completed
+IN lookup of any type and server mode with a NOERROR answer queues an Explorer
+zone discovery (`lookup-auto`) for each queried name, without per-lookup or
+hourly caps. It runs behind interactive discoveries and skips zones with an
+existing or pending zone run. A failed verification (for example a name that
+is not a zone apex) is not published and is not retried automatically for one
+day, but its responses still feed response-apex discovery, which finds the
+enclosing zone. Only a trace confirming the requested apex publishes an
+Explorer snapshot. Zones in `gdo_explorer.discovered_zone` are re-traced as
+`discovery-auto` jobs every `GDO_EXPLORER_DISCOVERED_INTERVAL` (default one
+day), up to `GDO_EXPLORER_DISCOVERED_WINDOW` (default 200) per scheduling cycle. The HTTP role may
 submit a bounded job but cannot modify published observations or choose a
 destination port or probe type; only DNS lookups accept destination addresses,
-and only public unicast ones.
+and only unicast ones (private and reserved ranges included).
 
-DNS lookups run in their own worker lane, so neither they nor discoveries can
-starve the other: up to `EXPLORER_LOOKUP_SLOTS` (default 4) lookups at once,
+DNS lookups run in their own worker process, `explorer-lookup-worker`
+(`python -m apps.explorer_api.worker --lane lookup`), while `explorer-worker`
+runs only the discovery lane (`--lane discovery`) together with scoring,
+scheduling and run expiry. Each lane holds its own Postgres advisory lock, so
+exactly one process serves it and lookups never compete with discovery for
+threads or CPU. Without `--lane` one process serves both lanes. Up to
+`EXPLORER_LOOKUP_SLOTS` (default 4, 8 in compose) lookups run at once,
 each with up to `EXPLORER_LOOKUP_CONCURRENCY` (default 64) queries in flight
 and at most 16 parallel root walks. Lookups are not limited per client and do
 not count towards the discovery admission limit or queue cap; a bulk request
 may hold any number of names. Only the worker sends packets, always to port
-53: resolver addresses come from the admin-managed list (public unicast
+53: resolver addresses come from the admin-managed list (unicast
 addresses only, see [Admin console](admin.md#public-resolvers)), custom
-addresses must be public unicast, and custom host names and authoritative or
-parent servers are resolved by discovery's iterative walk from the root (NS,
+addresses must be unicast, and custom host names and iterative, authoritative
+or parent servers are resolved by discovery's iterative walk from the root (NS,
 SOA, A and AAAA only, without recursion), not by libunbound. Every destination
-is screened again right before each send; a private or reserved address is
-recorded as `unsafe_destination` and not queried. Lookup answers are never
-cached or reused. AXFR is streamed to the database over TCP and stored in full.
+is screened again right before each send; a multicast or unspecified address is
+recorded as `non_unicast_destination` and not queried. Private, loopback and
+reserved addresses are queried. Lookup answers are never
+cached or reused; walks may start from a cached root referral (see below), but
+parent-server lookups always walk live. AXFR is streamed to the database over TCP and stored in full.
 
-The worker runs up to `EXPLORER_WORKER_SLOTS` (default 8) discoveries at once
+The worker runs up to `EXPLORER_WORKER_SLOTS` (default 64) discoveries at once,
+each without a query or time cap (only the 512-record snapshot limit applies),
 and is woken by a PostgreSQL `NOTIFY` when a job is queued, with a 5-second
 fallback poll. Only the process holding the queue lock runs jobs; a standby
 replica takes over when it exits. Equivalent in-flight requests join the same
@@ -604,12 +741,17 @@ delegation hops, glueless nameserver lookups, server checks, the child SOA and
 per-address samples) in parallel, and runs DNSSEC validation alongside the
 trace. Each run may send at most 256 queries within 30 seconds.
 
-DNS responses are never cached or reused, not even within a run. Every
-lookup walks live from the root: each delegation walk, each glueless
-nameserver lookup and each address family (A and AAAA) queries the root and
-every authority below it itself, even when a concurrent probe has just asked
-the same question. A large multi-provider zone therefore costs roughly
-100 queries. Identical evidence re-observed by such repeated live queries is
+DNS answers are never cached or reused, not even within a run. Only root
+and TLD referrals may be reused, through the worker's referral cache. Its
+lifetime is set in the [admin console](admin.md#root-and-tld-referral-cache)
+(`-1` never expires, `0` off, otherwise a cap in seconds; default 3600), and
+the worker re-reads the setting every minute. With the cache on, walks reuse
+cached root referrals, and glueless nameserver lookups also reuse cached TLD
+referrals. A cached hop sends no query and appears in no evidence. Every other
+hop, including the traced zone's own delegation and glue, is queried live,
+even when a concurrent probe has just asked the same question. A stale entry
+is dropped as soon as its servers stop answering, and the walk is repeated
+live from the root. Identical evidence re-observed by such repeated live queries is
 listed once in the result, and only distinct records count towards the
 512-record limit. The DNSSEC validator is a fresh libunbound process per
 run; whatever it holds in memory while chasing the DS/DNSKEY chain is

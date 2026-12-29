@@ -1,6 +1,7 @@
 import re
 
 from global_dns_observatory.contracts.models import canonical
+from global_dns_observatory.discovery.scope import public_name
 
 PRIMARY_TARGET = "example.com."
 SWEEP_LABEL = "example"
@@ -25,9 +26,15 @@ def is_sweep_target(name: str) -> bool:
 
 
 def is_allowed_target(name: str, primary: str = PRIMARY_TARGET) -> bool:
-    """The only names the observatory may probe: its primary target or the sweep label under a TLD."""
+    """Names the observatory may probe: its primary target, sweep zones, and any well-formed DNS name
+    other than the root, special-use and private namespaces included."""
     try:
         name = canonical(name)
     except ValueError:
         return False
-    return name == primary or is_sweep_target(name)
+    if name == primary or is_sweep_target(name):
+        return True
+    try:
+        return name != "." and public_name(name) == name
+    except ValueError:
+        return False

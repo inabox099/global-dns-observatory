@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import dns.exception
+import dns.flags
 import dns.message
 import dns.rcode
 import dns.rdatatype
@@ -156,6 +157,39 @@ class LookupIntegration(unittest.TestCase):
             with connect(os.environ["EXPLORER_TEST_ADMIN_DSN"]) as conn:
                 conn.execute("UPDATE gdo_admin.public_resolver SET enabled=true WHERE id='comodo'")
 
+    def test_positive_lookup_queues_zone_verification_for_every_name(self):
+        names = [f"auto-{self.tag}-{i}.net." for i in range(5)]
+        alias = f"alias-{self.tag}.net."
+        job = self.submit({"names": [alias, *names], "types": ["NS"]})
+
+        def answer(_, query, address):
+            name, _ = question(query)
+            return reply(query, (names[0] if name == alias else name, "NS", "ns.example.org."))
+
+        try:
+            self.run_worker(answer, job["id"])
+            status = self.client.get(f"/api/v1/lookups/{job['id']}").json()
+            self.assertEqual(status["summary"]["discovery_queued"], sorted([alias, *names]))
+            with connect(os.environ["EXPLORER_TEST_WORKER_DSN"]) as conn:
+                rows = conn.execute("SELECT id,name,priority,state,requester FROM gdo_explorer.job "
+                                    "WHERE kind='zone' AND name=ANY(%s) ORDER BY name", ([alias, *names],)).fetchall()
+            self.assertEqual([(r["name"], r["priority"], r["state"], r["requester"]) for r in rows],
+                             [(name, -1, "queued", "lookup-auto") for name in sorted([alias, *names])])
+            for row, confirmed in zip([r for r in rows if r["name"] in names], [False, True]):
+                payload = {"result": {"records": [
+                    {"role": "child_ns", "zone": row["name"], "owner": row["name"], "value": "ns.example.org."}
+                ] if confirmed else [], "reason": "test", "completeness": "partial"}}
+                with patch.object(store, "connection", lambda: connect(os.environ["EXPLORER_TEST_WORKER_DSN"])), \
+                        patch.object(worker, "collect", return_value=payload), patch.object(worker, "score"):
+                    worker.process(dict(id=row["id"], kind="zone", name=row["name"], lookup_auto=True))
+            with connect(os.environ["EXPLORER_TEST_ADMIN_DSN"]) as conn:
+                published = conn.execute("SELECT name FROM gdo_explorer.member WHERE kind='zone' AND name=ANY(%s)",
+                                         (names,)).fetchall()
+                self.assertEqual([r["name"] for r in published], [names[1]])
+        finally:
+            with connect(os.environ["EXPLORER_TEST_ADMIN_DSN"]) as conn:
+                conn.execute("DELETE FROM gdo_explorer.job WHERE kind='zone' AND name=ANY(%s)", ([alias, *names],))
+
     def test_selected_resolvers_and_custom_server_run_in_one_lookup(self):
         name = f"selected-{self.tag}.example.org"
         job = self.submit({"names": [name], "servers": {"mode": "selected", "resolver_ids": ["quad9", "google"],
@@ -170,13 +204,33 @@ class LookupIntegration(unittest.TestCase):
         self.assertEqual([(r["ord"], r["server_mode"], r["address"]) for r in rows],
                          [(0, "resolver", "8.8.8.8"), (1, "resolver", "9.9.9.9"), (2, "custom", "8.8.4.4")])
 
+    def test_custom_server_evidence_is_queued_in_the_user_lane_and_resolvers_are_skipped(self):
+        name = f"gone-{self.tag}.example.org"
+
+        def negative(_, query, addr):
+            response = reply(query, rcode=dns.rcode.NXDOMAIN, authority=[("example.org.", "SOA", SOA)])
+            response.flags |= dns.flags.AA
+            return response
+
+        job = self.submit({"names": [name], "servers": {"mode": "selected", "resolver_ids": ["google"],
+                                                      "custom": ["8.8.4.4"]}})
+        self.run_worker(negative, job["id"])
+        with connect(os.environ["EXPLORER_TEST_ADMIN_DSN"]) as conn:
+            queued = conn.execute("SELECT source_key,source_mode,observation->>'qname' AS qname "
+                                  "FROM observatory.response_observation WHERE source_key LIKE %s",
+                                  (f"explorer:{job['id']}:%",)).fetchall()
+            conn.execute("DELETE FROM observatory.response_observation WHERE source_key LIKE %s",
+                         (f"explorer:{job['id']}:%",))
+        self.assertEqual(queued, [{"source_key": f"explorer:{job['id']}:0:1", "source_mode": "explorer_user",
+                                   "qname": name + "."}])
+
     def test_submit_validates_joins_and_only_the_requester_cancels(self):
         name = f"join-{self.tag}.example.org"
-        body = {"names": [name, "10.0.0.1", "bad..name", "8.8.4.4"], "types": ["A", "MX"],
+        body = {"names": [name, "224.0.0.1", "bad..name", "8.8.4.4"], "types": ["A", "MX"],
                 "servers": {"mode": "resolver", "resolver": "google"}}
         self.assertEqual(self.client.post("/api/v1/lookups", json=body).status_code, 403)
         self.assertEqual(self.submit(dict(body, options={"bogus": True}), 422)["detail"][0]["type"], "extra_forbidden")
-        nothing = self.submit({"names": ["10.0.0.1", "", "bad..name"]}, 422)["detail"]
+        nothing = self.submit({"names": ["224.0.0.1", "", "bad..name"]}, 422)["detail"]
         self.assertEqual([r["line"] for r in nothing["rejected"]], [1, 3])
 
         first = self.submit(body)
@@ -442,7 +496,7 @@ class ResolverAdministration(unittest.TestCase):
             "id": "lab", "label": "Lab resolver", "addresses": ["9.9.9.10", "2620:fe::10"], "enabled": True})
         self.assertEqual(self.published()["lab"], ["9.9.9.10", "2620:fe::10"])
 
-        for bad in (["10.0.0.1"], ["::ffff:8.8.8.8"], ["192.0.2.1"], ["not-an-ip"], []):
+        for bad in (["0.0.0.0"], ["224.0.0.1"], ["fe80::1%eth0"], ["not-an-ip"], []):
             with self.assertRaises(ValueError):
                 admin.save_resolver(self.admin_dsn, first["revision"], "lab", "Lab", bad, True, 5, create=False)
         with self.assertRaises(ValueError):

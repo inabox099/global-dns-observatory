@@ -32,9 +32,10 @@ class AdapterTests(unittest.TestCase):
             self.assertTrue(all(not q.flags & dns.flags.RD for q, _ in fixture.requests))
             self.assertEqual([p for _, p in fixture.requests], ["udp", "tcp"])
 
-    def test_public_worker_rejects_private_endpoint(self) -> None:
-        with self.assertRaisesRegex(BudgetExceeded, "unsafe_endpoint"):
-            Adapter(time.monotonic() + 2).query("fixture.", "NS", "127.0.0.1", "main")
+    def test_worker_rejects_non_unicast_endpoint(self) -> None:
+        for endpoint in ("224.0.0.1", "0.0.0.0", "ff02::1", "ns.fixture."):
+            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(BudgetExceeded, "non_unicast_endpoint"):
+                Adapter(time.monotonic() + 2).query("fixture.", "NS", endpoint, "main")
 
     def test_back_to_back_queries_are_not_paced(self) -> None:
         sends = []

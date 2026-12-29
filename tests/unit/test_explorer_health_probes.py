@@ -85,7 +85,7 @@ class LookupTests(unittest.TestCase):
         out = _lookup.lookup(_AsyncContext(table), [host], [ip], budget=1)
         self.assertTrue(out["complete"])
         self.assertEqual(out["hosts"][host], {"cname": "real.example.net.", "A": [ip], "AAAA": [],
-                                              "rcode": {"A": 0, "AAAA": 0}})
+                                              "rcode": {"A": 0, "AAAA": 0}, "terminal_aaaa": "unknown"})
         self.assertEqual(out["ptr"][ip], {"rcode": 0, "names": ["ns1.example.net."]})
         self.assertEqual(out["asn"][ip], {"rcode": 0, "asns": [64500, 64501], "prefix": "192.0.2.0/24"})
 
@@ -107,11 +107,11 @@ class LookupBounds(unittest.TestCase):
     @patch("apps.explorer_api.validation.subprocess.run")
     def test_inputs_filtered_and_deadline_bounded(self, run):
         run.return_value = SimpleNamespace(stdout=json.dumps({"hosts": {}, "ptr": {}, "asn": {}}).encode())
-        out = lookup_names(["NS1.Example.NET", "localhost", "bad\\name"], ["192.0.2.1", "10.0.0.1", "8.8.8.8"])
+        out = lookup_names(["NS1.Example.NET", "localhost", "bad\\name"], ["192.0.2.1", "224.0.0.1", "8.8.8.8"])
         self.assertEqual(out["status"], "complete")
         sent = json.loads(run.call_args.kwargs["input"])
-        self.assertEqual(sent["hosts"], ["ns1.example.net."])
-        self.assertEqual(sent["addresses"], ["8.8.8.8"])
+        self.assertEqual(sent["hosts"], ["localhost.", "ns1.example.net."])
+        self.assertEqual(sent["addresses"], ["192.0.2.1", "8.8.8.8"])
         self.assertLessEqual(run.call_args.kwargs["timeout"], 15)
         self.assertNotIn("shell", run.call_args.kwargs)
 
@@ -222,20 +222,21 @@ class ConformanceTests(unittest.TestCase):
         resp.answer.append(dns.rrset.from_text("version.bind.", 0, "CH", "TXT", '"BIND 9.18\\010x"'))
         self.assertEqual(conformance.summarize(resp, query, 0, 50)["banner"], "BIND 9.18?x")
 
-    def test_targets_are_public_and_capped(self):
+    def test_targets_include_private_unicast_and_are_capped(self):
         def rec(owner, rrtype, value, role, zone="example.net.", endpoint=""):
             return SimpleNamespace(owner=owner, rrtype=rrtype, value=value, role=role, zone=zone, endpoint=endpoint)
         records = [rec("example.net.", "NS", "ns1.example.net.", "parent_ns", endpoint="8.8.4.4"),
                    rec("example.net.", "NS", "ns2.example.org.", "child_ns"),
                    rec("ns1.example.net.", "A", "8.8.8.8", "glue"),
                    rec("ns1.example.net.", "A", "10.0.0.1", "glue"),
+                   rec("ns1.example.net.", "A", "224.0.0.1", "glue"),
                    rec("ns2.example.org.", "AAAA", "2001:4860:4860::8888", "resolved"),
                    rec("ns2.example.org.", "A", "8.8.8.8", "resolved"),
                    rec("other.example.", "A", "1.1.1.1", "glue")]
         endpoints, parents, total = conformance.targets(cast(Any, SimpleNamespace(records=records)), "example.net.")
-        self.assertEqual(endpoints, {"2001:4860:4860::8888": ["ns2.example.org."],
+        self.assertEqual(endpoints, {"10.0.0.1": ["ns1.example.net."], "2001:4860:4860::8888": ["ns2.example.org."],
                                      "8.8.8.8": ["ns1.example.net.", "ns2.example.org."]})
-        self.assertEqual((parents, total), (["8.8.4.4"], 2))
+        self.assertEqual((parents, total), (["8.8.4.4"], 3))
 
     def test_root_skips_upward_referral_and_case_tests(self):
         self.assertNotIn("upward_referral", conformance.tests(dns.name.root))

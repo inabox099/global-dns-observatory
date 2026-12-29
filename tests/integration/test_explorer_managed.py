@@ -108,7 +108,7 @@ class ManagedZonesIntegration(unittest.TestCase):
         self.assertEqual({s["host"] for s in found["servers"]}, {f"ns.{zone}", f"ns2.{zone}"})
         self.assertEqual(self.alice.get(f"{base}/ns-groups/discover",
                                         params={"zone": f"unseen-{uuid4().hex[:8]}.net"}).status_code, 404)
-        self.assertEqual(self.alice.get(f"{base}/ns-groups/discover", params={"zone": "localhost"}).status_code, 422)
+        self.assertEqual(self.alice.get(f"{base}/ns-groups/discover", params={"zone": "bad..name"}).status_code, 422)
 
         added = self.alice.post(f"{base}/zones", headers=CSRF, json={
             "zone": zone.upper().rstrip("."), "tags": ["prod"], "notes": "=HYPERLINK(1)", "ns_group_id": group["id"]})

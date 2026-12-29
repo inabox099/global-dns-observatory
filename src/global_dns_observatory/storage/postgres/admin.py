@@ -13,6 +13,7 @@ from psycopg.types.json import Jsonb
 from global_dns_observatory.contracts.models import InventoryEntry, canonical
 from global_dns_observatory.contracts.policy import InitialProbeType, PolicyScope
 from global_dns_observatory.contracts.recurrence import can_recur, catalog, interval_minutes
+from global_dns_observatory.discovery.scope import public_unicast
 from global_dns_observatory.probes.policy_config import (
     PolicyDenied, load_policy_config, policy_config_path, read_policy_state,
 )
@@ -47,7 +48,7 @@ ACTIVE = """FROM observatory.manual_entry e JOIN observatory.dns_name n USING(na
 def _zone(zone: str) -> str:
     zone = canonical(zone)
     if not is_allowed_target(zone, PRIMARY_TARGET):
-        raise ValueError("Unsupported inventory target")
+        raise ValueError("Inventory targets must be well-formed DNS names other than the root")
     return zone
 
 
@@ -73,7 +74,8 @@ def _write(dsn: str, revision: int, action: str):
 def config(dsn: str, search: str = "", offset: int = 0, limit: int = 50) -> dict:
     with connect(dsn) as c:
         c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        settings = required(c.execute("SELECT revision,paused FROM gdo_admin.settings").fetchone())
+        settings = required(c.execute(
+            "SELECT revision,paused,referral_cache_seconds FROM gdo_admin.settings").fetchone())
         sources = c.execute("SELECT s.reference AS source,s.kind,h.revision_id AS head FROM observatory.inventory_source s "
                             "LEFT JOIN observatory.source_head h USING(source_id) WHERE s.kind IN ('manual','dataset') "
                             "ORDER BY s.reference").fetchall()
@@ -455,6 +457,11 @@ def set_paused(dsn: str, revision: int, paused: bool) -> None:
                       "WHERE next_due_at<=now()")
 
 
+def set_referral_cache(dsn: str, revision: int, seconds: int) -> None:
+    with _write(dsn, revision, f"referral cache {seconds}s") as c:
+        c.execute("UPDATE gdo_admin.settings SET referral_cache_seconds=%s", (seconds,))
+
+
 def policy_impact(dsn: str, removed: list[dict]) -> dict:
     """Count recurring timers and live tasks bound to authorizations a policy edit removes."""
     removed = [r for r in removed if not is_protocol_probe(r["probe_type"])]
@@ -478,22 +485,16 @@ def policy_impact(dsn: str, removed: list[dict]) -> dict:
 
 
 RESOLVER_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
-_PUBLIC_V6 = ipaddress.IPv6Network("2000::/3")
-_SPECIAL_V6 = tuple(map(ipaddress.IPv6Network, ("2001::/23", "2002::/16")))
 
 
 def _resolver_address(value: str) -> str:
-    """A public unicast host address; the Explorer worker sends lookups only to these, on port 53."""
+    """A unicast host address (private ranges allowed); the Explorer worker sends lookups to it on port 53."""
     try:
         address = ipaddress.ip_address(value.strip())
     except ValueError as exc:
         raise ValueError(f"{value!r} is not an IP address") from exc
-    public = address.is_global and not address.is_multicast and not address.is_reserved
-    if isinstance(address, ipaddress.IPv6Address):
-        public = public and address.scope_id is None and address in _PUBLIC_V6 \
-            and not any(address in net for net in _SPECIAL_V6)
-    if not public:
-        raise ValueError(f"{address} is not a public unicast address")
+    if not public_unicast(str(address)):
+        raise ValueError(f"{address} is not a unicast address")
     return address.compressed
 
 

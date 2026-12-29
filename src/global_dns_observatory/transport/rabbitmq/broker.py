@@ -4,10 +4,10 @@ import aio_pika
 QUEUES = ("gdo.tasks", "gdo.results", "gdo.lifecycle", "gdo.quarantine")
 
 
-async def open_channel(url: str):
+async def open_channel(url: str, prefetch: int = 1):
     connection = await aio_pika.connect_robust(url, timeout=10)
     channel = await connection.channel(publisher_confirms=True, on_return_raises=True)
-    await channel.set_qos(prefetch_count=1)
+    await channel.set_qos(prefetch_count=prefetch)
     for name in QUEUES:
         await channel.declare_queue(
             name, durable=True,

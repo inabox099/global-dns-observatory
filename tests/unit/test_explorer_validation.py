@@ -18,7 +18,7 @@ class ValidationBounds(unittest.TestCase):
 
     @patch("apps.explorer_api.validation.subprocess.run")
     def test_admission_before_execution(self, run):
-        for name in ("bad\\name", "localhost", "127.0.0.1"):
+        for name in ("bad\\name", "a..b", "127.0.0.1"):
             with self.assertRaises(ValueError):
                 validate_zone(name)
         self.assertEqual(validate_zone("a." * 12)["status"], "indeterminate")

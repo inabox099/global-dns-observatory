@@ -1,9 +1,10 @@
 """Worker-only engine for Explorer DNS lookups.
 
 Every (name, type) item is sent to each selected destination: one or all admin-managed public
-resolvers, user-entered nameservers, or the authoritative/parent servers found by a live walk from
-the root (once per name; no answer is cached or reused). Destinations are public unicast addresses
-on port 53 only and are screened again right before each send. Results and every returned record
+resolvers, user-entered nameservers, or servers found by a live walk from the root (once per name;
+no answer is cached or reused): every nameserver of the zone (iterative), only those in the zone's own
+apex NS RRset (authoritative), or the parent zone's servers (parent). Destinations are unicast addresses
+(private ones included) on port 53 only and are screened again right before each send. Results and every returned record
 are written to PostgreSQL in batches; zone transfers are streamed, never held whole in memory.
 """
 
@@ -35,12 +36,15 @@ import dns.rdataclass
 import dns.rdatatype
 from psycopg.types.json import Jsonb
 
-from global_dns_observatory.contracts.models import IPVersion
+from global_dns_observatory.contracts.models import IPVersion, now
+from global_dns_observatory.discovery.response_apex import observe
 from global_dns_observatory.probes.dns_trace.adapter import BudgetExceeded, Probe, reachable_versions
+from global_dns_observatory.probes.dns_trace.referral_cache import shared_cache
 
+from . import discovery_queue
 from .collector import PublicAdapter, PublicTrace
 from .discovery_policy import public_name, public_unicast
-from .lookup_contract import items, server_sources
+from .lookup_contract import WALKED, items, server_sources
 
 log = logging.getLogger(__name__)
 
@@ -248,6 +252,7 @@ class Step:
     error: str | None
     size: int | None = None
     records: list[tuple[int, str, int, str, str, str]] = field(default_factory=list)
+    discovery: dict | None = None  # Queue entry when the response evidences a zone apex.
 
 
 @dataclass
@@ -259,7 +264,7 @@ class Located:
 
 
 class Walker(Protocol):
-    def locate(self, name: str, parent: bool, versions: list[str]) -> Located: ...
+    def locate(self, name: str, mode: str, versions: list[str]) -> Located: ...
 
     def host_addresses(self, host: str, versions: list[str]) -> tuple[list[str], str | None]: ...
 
@@ -271,7 +276,7 @@ class LookupAdapter(PublicAdapter):
         try:
             target = public_name(probe.name, service_labels=True)
         except ValueError as exc:
-            raise BudgetExceeded("excluded_namespace") from exc
+            raise BudgetExceeded("invalid_dns_name") from exc
         if probe.recursion_desired or probe.rrtype not in {"NS", "SOA", "A", "AAAA"}:
             raise BudgetExceeded("disallowed_query")
         return replace(probe, name=target)
@@ -298,6 +303,7 @@ def soa_apex(reply: dns.message.Message, name: str) -> str | None:
 
 def _steps(adapter: PublicAdapter) -> list[Step]:
     steps = []
+    discovered = {e["key"]: e for e in discovery_queue.from_attempts(adapter.attempts)}
     for attempt in sorted(adapter.attempts, key=lambda a: a.started_at):
         records, rcode, flags, size = [], None, None, None
         if attempt.response_wire:
@@ -314,25 +320,25 @@ def _steps(adapter: PublicAdapter) -> list[Step]:
                           transport=attempt.transport, rcode=rcode, flags=flags,
                           elapsed_ms=round(attempt.duration_ms, 1),
                           error=None if attempt.outcome == "response" else (attempt.error or attempt.outcome),
-                          size=size, records=records))
+                          size=size, records=records, discovery=discovered.get(str(attempt.measurement_id))))
     return steps
 
 
 class TraceWalker:
-    """Finds authoritative or parent servers with discovery's iterative walk, starting at the root each time."""
+    """Finds a zone's or its parent's servers with discovery's iterative walk, reusing only cached root/TLD referrals."""
 
     def _trace(self, adapter: PublicAdapter, versions: list[str]) -> PublicTrace:
         roots = [ip for ips in root_servers().values() for ip in ips]
-        return PublicTrace(adapter, roots, cast(list[IPVersion], versions))
+        return PublicTrace(adapter, roots, cast(list[IPVersion], versions), shared_cache())
 
-    def locate(self, name: str, parent: bool, versions: list[str]) -> Located:
+    def locate(self, name: str, mode: str, versions: list[str]) -> Located:
         with LookupAdapter() as adapter:
             trace = self._trace(adapter, versions)
             zone: str | None = None
             destinations: list[Destination] = []
             error = None
             try:
-                zone, hosts = self._servers(trace, name, parent)
+                zone, hosts = self._servers(trace, name, mode)
                 destinations = self._addresses(trace, zone, hosts)
             except BudgetExceeded as exc:
                 error = str(exc)
@@ -341,8 +347,10 @@ class TraceWalker:
                 error = "walk_failed"
             return Located(zone=zone, destinations=destinations, steps=_steps(adapter), error=error)
 
-    def _servers(self, trace: PublicTrace, name: str, parent: bool) -> tuple[str, set[str]]:
-        reply, attempt, walked = trace.walk(name, "SOA", "lookup")
+    def _servers(self, trace: PublicTrace, name: str, mode: str) -> tuple[str, set[str]]:
+        parent = mode == "parent"
+        # A parent lookup needs the referral into the zone itself, so none of its hops may come from cache.
+        reply, attempt, walked = trace.walk(name, "SOA", "lookup", live=parent)
         apex = soa_apex(reply, name) or walked
         if not dns.name.from_text(apex).is_subdomain(dns.name.from_text(walked)):
             apex = walked
@@ -358,7 +366,8 @@ class TraceWalker:
             # When one server set serves both zones the walk stops above the apex; its zone is the parent.
             zone = cuts.get(apex) or walked if apex in cuts else walked
             return zone, set(hosts.get(zone, ()))
-        found = set(hosts.get(apex, ()))
+        # Iterative: every server the walk met for the zone plus its apex NS; authoritative: the apex NS only.
+        found = set(hosts.get(apex, ())) if mode == "iterative" or apex == "." else set()
         if apex != ".":
             # The zone's own NS RRset, from the server that answered authoritatively.
             try:
@@ -370,6 +379,8 @@ class TraceWalker:
                 if not found:
                     raise
                 log.debug("Apex NS query for %s failed: %s", apex, exc)
+            if not found:
+                raise BudgetExceeded("no_zone_ns")
         return apex, found
 
     def _addresses(self, trace: PublicTrace, zone: str, hosts: set[str]) -> list[Destination]:
@@ -454,6 +465,7 @@ class Writer:
         self.lock = threading.Lock()
         self.records: list[tuple] = []
         self.queries: list[tuple] = []
+        self.discovered: list[dict] = []
         self.progress = {"items_done": 0, "items_total": total, "queries": 0}
         self.flushed = time.monotonic()
         self.cancelled = threading.Event()
@@ -464,14 +476,21 @@ class Writer:
             if len(self.records) >= RECORD_BATCH:
                 self._flush()
 
-    def add_query(self, row: dict) -> None:
+    def add_query(self, row: dict, discovery: dict | None = None) -> None:
         values = tuple(Jsonb(row[c]) if c == "edns" and row.get(c) is not None else row.get(c) for c in QUERY_COLUMNS)
         with self.lock:
             self.queries.append(values)
+            if discovery is not None:
+                self.discovered.append(discovery)
             if row["step"] == "query":
                 self.progress["queries"] += 1
             if len(self.queries) >= QUERY_BATCH or time.monotonic() - self.flushed >= FLUSH_SECONDS:
                 self._flush()
+
+    def add_discovery(self, entries: list[dict]) -> None:
+        if entries:
+            with self.lock:
+                self.discovered.extend(entries)
 
     def item_done(self) -> None:
         with self.lock:
@@ -494,9 +513,11 @@ class Writer:
             row = cur.execute("UPDATE gdo_explorer.job SET payload=jsonb_set(payload,'{progress}',%s),"
                               "updated_at=now() WHERE id=%s RETURNING cancel_requested",
                               (Jsonb(self.progress), self.job_id)).fetchone()
+        discovery_queue.enqueue(self.conn, self.job_id, self.discovered)
         self.conn.commit()
         self.records.clear()
         self.queries.clear()
+        self.discovered.clear()
         self.flushed = time.monotonic()
         if row and row["cancel_requested"]:
             self.cancelled.set()
@@ -552,7 +573,7 @@ class Lookup:
             if dest.address is None:
                 self.writer.add_query(self.row(item, ord_, "query", name, qtype, **base, error=dest.error))
             elif not public_unicast(dest.address):
-                self.writer.add_query(self.row(item, ord_, "query", name, qtype, **base, error="unsafe_destination"))
+                self.writer.add_query(self.row(item, ord_, "query", name, qtype, **base, error="non_unicast_destination"))
             elif qtype == "AXFR":
                 self.transfer(item, ord_, name, base)
             else:
@@ -605,7 +626,18 @@ class Lookup:
                 digest.add(owner, rdclass, rdtype, rdata)
         self.records(item, ord_, records)
         self.writer.add_query(self.row(item, ord_, "query", name, qtype, **values, **meta, size=size,
-                                       record_count=len(records), answer_digest=digest.hexdigest(meta["rcode"])))
+                                       record_count=len(records), answer_digest=digest.hexdigest(meta["rcode"])),
+                              self.discovery(item, ord_, base["server_mode"], query, response))
+
+    @staticmethod
+    def discovery(item: int, ord_: int, server_mode: str, query: dns.message.Message,
+                  response: dns.message.Message) -> dict | None:
+        mode = discovery_queue.lookup_mode(server_mode)
+        observation = observe(query, response) if mode else None
+        if observation is None:
+            return None
+        return {"key": f"{item}:{ord_}", "source_mode": mode, "observed_at": now().isoformat(),
+                "observation": observation}
 
     def transfer(self, item: int, ord_: int, name: str, base: dict) -> None:
         query = build_query(name, "AXFR", self.request["qclass"], self.options)
@@ -672,7 +704,7 @@ class Lookup:
     def run(self, concurrency: int = CONCURRENCY) -> None:
         options = self.options
         sources = server_sources(self.request["servers"])
-        walks_needed = [source["mode"] for source in sources if source["mode"] in ("authoritative", "parent")]
+        walks_needed = [source["mode"] for source in sources if source["mode"] in WALKED]
         static: list[tuple[str, Destination]] = []
         for source in sources:
             mode = source["mode"]
@@ -699,7 +731,8 @@ class Lookup:
                     for mode in walks_needed:
                         if self.writer.cancelled.is_set():
                             return
-                        located = self.walker.locate(name, mode == "parent", self.versions)
+                        located = self.walker.locate(name, mode, self.versions)
+                        self.writer.add_discovery([s.discovery for s in located.steps if s.discovery])
                         if options["trace"]:
                             steps.extend((mode, step) for step in located.steps)
                         found = [d for d in located.destinations if d.address is None or family_ok(d.address, self.versions)]
@@ -709,7 +742,8 @@ class Lookup:
                             found = [Destination(label=mode, address=None, zone=located.zone, error=error)]
                         destinations.extend((mode, d) for d in (found[:1] if options["only_first"] else found))
                     if options["trace"] and not walks_needed:
-                        located = self.walker.locate(name, False, self.versions)
+                        located = self.walker.locate(name, "iterative", self.versions)
+                        self.writer.add_discovery([s.discovery for s in located.steps if s.discovery])
                         steps.extend((sources[0]["mode"], step) for step in located.steps)
                     first = group[0][0]
                     with self.lock:
@@ -767,6 +801,11 @@ def execute(job_id, request: dict, connection: Callable, *, transport=None, walk
         state = "partial" if cancelled else "complete"
         conn.execute("UPDATE gdo_explorer.job SET state=%s,payload=payload||%s,updated_at=now() WHERE id=%s",
                      (state, Jsonb({"summary": summary, "progress": writer.progress}), job_id))
+        if not cancelled and request["qclass"] == "IN":
+            queued = conn.execute("SELECT gdo_explorer.enqueue_lookup_zones(%s) AS zones", (job_id,)).fetchone()
+            if queued and queued["zones"]:
+                conn.execute("UPDATE gdo_explorer.job SET payload=jsonb_set(payload,'{summary,discovery_queued}',%s) "
+                             "WHERE id=%s", (Jsonb(queued["zones"]), job_id))
         conn.commit()
         return state
 

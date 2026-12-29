@@ -92,6 +92,11 @@ class Pause(Revision):
     paused: bool
 
 
+class ReferralCache(Revision):
+    # -1: never expires, 0: off, otherwise a cap in seconds (at most one year).
+    seconds: StrictInt = Field(ge=-1, le=31_536_000)
+
+
 class Entry(Body):
     head: UUID | None
     entry: InventoryEntry
@@ -282,6 +287,11 @@ def create_app() -> FastAPI:
     @app.put(API + "/recurrence")
     def pause(req: Request, data: Pause):
         admin.set_paused(req.app.state.dsn, data.revision, data.paused)
+        return {}
+
+    @app.put(API + "/referral-cache")
+    def referral_cache(req: Request, data: ReferralCache):
+        admin.set_referral_cache(req.app.state.dsn, data.revision, data.seconds)
         return {}
 
     @app.get(API + "/resolvers")

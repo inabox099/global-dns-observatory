@@ -2,6 +2,7 @@ import ipaddress
 import threading
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from itertools import count
 from pathlib import Path
 
 import dns.flags
@@ -14,6 +15,7 @@ from global_dns_observatory.contracts.models import (
     Attempt, IPVersion, Record, Role, RRType, TraceResult, canonical, now, resolved_scope, scope_key,
 )
 from global_dns_observatory.probes.dns_trace.adapter import Adapter, BudgetExceeded, Probe
+from global_dns_observatory.probes.dns_trace.referral_cache import ReferralCache
 
 # Level 0 is every delegation on the main path; level 1 adds delegations crossed while resolving those hosts.
 COMPLETION_DEPTH = 1
@@ -35,7 +37,8 @@ def root_addresses(path: Path) -> list[str]:
 
 
 class Trace:
-    def __init__(self, adapter: Adapter, roots: list[str], versions: list[IPVersion] | None = None) -> None:
+    def __init__(self, adapter: Adapter, roots: list[str], versions: list[IPVersion] | None = None,
+                 cache: ReferralCache | None = None) -> None:
         self.adapter = adapter
         self.roots = roots
         self.versions: list[IPVersion] = versions or ["v4", "v6"]
@@ -43,12 +46,20 @@ class Trace:
         # Output only: identical evidence re-observed by another live query is listed once.
         self.evidence: set[tuple] = set()
         self.complete: set[str] = set()
-        # No DNS answer is retained to steer another query: every walk starts at the root and
-        # every address lookup is a fresh observation, even when another probe asked the same.
+        # Only root and TLD referrals may be reused (see `cacheable`); every answer and every other
+        # referral is a fresh observation, even when another probe asked the same.
+        self.cache = cache
         self.lock = threading.RLock()
         self.answered_families: set[tuple[str, str]] = set()
         self.outcomes: dict[str, str] = {}
         self.soa_checked: set[str] = set()
+        # Addresses that never replied in this trace; fallbacks skip them instead of waiting for the same
+        # timeouts again. One that answered before only ignored that name, so it stays usable. Some servers
+        # drop only AAAA queries, so silence to AAAA skips only later AAAA queries. Per-server checks still
+        # probe every address.
+        self.unresponsive: set[str] = set()
+        self.unresponsive_aaaa: set[str] = set()
+        self.responsive: set[str] = set()
 
     def admit(self, count: int) -> None:
         """Called under the lock before `count` new records are stored; may refuse them."""
@@ -98,7 +109,7 @@ class Trace:
         address = ipaddress.ip_address(ip)
         if self.adapter.fixture_endpoint is not None and ip == self.adapter.fixture_endpoint[0]:
             return True
-        return address.is_global and f"v{address.version}" in self.versions
+        return not (address.is_multicast or address.is_unspecified) and f"v{address.version}" in self.versions
 
     def eligible_host(self, name: str) -> bool:
         """May this learned NS name supply glue or be resolved as a dependency?"""
@@ -106,12 +117,14 @@ class Trace:
 
     def ask(self, name: str, kind: str, endpoints: list[str], branch: str):
         for ip in dict.fromkeys(endpoints):
-            if not self.usable(ip):
+            if not self.usable(ip) or ip in self.unresponsive or (kind == "AAAA" and ip in self.unresponsive_aaaa):
                 continue
             parent = None
             for retry in range(2):
                 reply, attempt = self.adapter.query(name, kind, ip, branch, parent=parent)
                 parent = attempt.measurement_id
+                if reply is not None:
+                    self.responsive.add(ip)
                 if reply is not None and reply.flags & dns.flags.TC:
                     reply, attempt = self.adapter.query(name, kind, ip, branch, "tcp", parent)
                 if reply is not None and not reply.flags & dns.flags.TC:
@@ -119,14 +132,19 @@ class Trace:
                         return reply, attempt
                 if reply is not None:
                     break
+            else:
+                if kind == "AAAA":
+                    self.unresponsive_aaaa.add(ip)
+                elif ip not in self.responsive:
+                    self.unresponsive.add(ip)
         raise BudgetExceeded("no_responding_authority")
 
     def addresses(self, name: str, branch: str, depth: int, chain: tuple[str, ...] = ()) -> list[str]:
         if not self.eligible_host(name):
-            raise BudgetExceeded("excluded_namespace")
+            raise BudgetExceeded("ineligible_host")
         # A host already being resolved further up this dependency chain is a loop, as in a serial walk.
-        if depth > 8 or name in chain:
-            raise BudgetExceeded("address_dependency_loop_or_depth")
+        if name in chain:
+            raise BudgetExceeded("address_dependency_loop")
         chain = (*chain, name)
 
         def family(kind: str) -> tuple[list[str], str]:
@@ -184,19 +202,39 @@ class Trace:
                 raise result
         return values
 
-    def walk(self, name: str, kind: str, branch: str, depth: int = 0, chain: tuple[str, ...] = ()):
-        """Iterate from the root on live answers only; no earlier referral of this or any run is reused."""
+    def cacheable(self, zone: str, branch: str) -> bool:
+        """Root referrals are reused by every walk; TLD referrals only by nameserver address lookups."""
+        return self.cache is not None and (zone == "." or (zone.count(".") == 1 and branch.startswith("address:")))
+
+    def walk(self, name: str, kind: str, branch: str, depth: int = 0, chain: tuple[str, ...] = (),
+             live: bool = False):
+        """Iterate from the root on live answers, reusing only cached root/TLD referrals unless `live`."""
         target = dns.name.from_text(name)
-        if any(target.is_subdomain(dns.name.from_text(suffix)) for suffix in ("local.", "localhost.", "onion.", "home.arpa.", "invalid.", "test.")):
-            raise BudgetExceeded("excluded_namespace")
         zone, endpoints, hosts = ".", list(self.roots), []
         seen = set()
-        for hop in range(32):
+        cached: tuple[str, str] | None = None
+        # Each referral must be strictly below the current zone and at or above the target, so the
+        # walk ends after at most one hop per target label.
+        for hop in count():
+            if not live and self.cache is not None and self.cacheable(zone, branch):
+                hit = self.cache.get(zone, name)
+                # The walked name's own delegation and glue are always observed live.
+                if (hit is not None and hit.cut != name and hit.cut not in seen
+                        and any(self.usable(ip) for ip in hit.endpoints)):
+                    seen.add(hit.cut)
+                    cached = (zone, hit.cut)
+                    zone, endpoints = hit.cut, list(hit.endpoints)
+                    hosts = [host for host in hit.hosts if self.eligible_host(host)]
+                    continue
             try:
                 reply, attempt = self.ask(name, kind, endpoints, f"{branch}/{hop}")
             except BudgetExceeded as exc:
                 if str(exc) != "no_responding_authority":
                     raise
+                if cached is not None and cached[1] == zone and self.cache is not None:
+                    # A stale referral: forget it and repeat the whole walk live.
+                    self.cache.drop(*cached)
+                    return self.walk(name, kind, branch, depth, chain, live=True)
                 for host in hosts:
                     try:
                         alternatives = self.addresses(host, f"address:{host}", depth + 1, chain)
@@ -227,6 +265,7 @@ class Trace:
                 self.complete.add(scope_key("glue", cut, zone, attempt.endpoint))
             hosts = [host for rr in referral if self.eligible_host(host := canonical(rr.target.to_text()))]
             endpoints = []
+            ttl = referral.ttl
             for additional in reply.additional:
                 owner = canonical(additional.name.to_text())
                 if additional.rdtype in {dns.rdatatype.A, dns.rdatatype.AAAA}:
@@ -235,6 +274,7 @@ class Trace:
                     self.record(additional, "glue" if usable else "additional", cut, zone, attempt)
                     if usable:
                         endpoints.extend(r.address for r in additional)
+                        ttl = min(ttl, additional.ttl)
             if not any(self.usable(ip) for ip in endpoints):
                 for host in hosts:
                     endpoints = self.addresses(host, f"address:{host}", depth + 1, chain)
@@ -242,8 +282,10 @@ class Trace:
                         break
             if not any(self.usable(ip) for ip in endpoints):
                 raise BudgetExceeded("no_usable_address")
+            if self.cache is not None and self.cacheable(zone, branch):
+                self.cache.put(zone, cut, hosts, endpoints, ttl)
             zone = cut
-        raise BudgetExceeded("referral_depth")
+        raise AssertionError("unreachable")
 
     def ns_hosts(self) -> dict[str, set[str]]:
         hosts: dict[str, set[str]] = {}
@@ -326,7 +368,10 @@ class Trace:
             if host not in self.outcomes and not self.has_glue(host):
                 self.outcomes[host] = f"skipped:{reason}"
 
-    def bootstrap(self) -> None:
+    def bootstrap(self, target: str = ".") -> None:
+        # The root's own authority is re-confirmed once per cache period, and on every trace of the root.
+        if self.cache is not None and target != "." and self.cache.root_verified():
+            return
         # The root is a bootstrap authority, not a fictional parent referral.
         root, attempt = self.ask(".", "SOA", self.roots, "bootstrap")
         root_soa = [rr for rr in root.answer if rr.rdtype == dns.rdatatype.SOA and rr.name == dns.name.root]
@@ -334,6 +379,8 @@ class Trace:
             raise BudgetExceeded("invalid_root_authority")
         for rrset in root_soa:
             self.record(rrset, "soa", ".", None, attempt)
+        if self.cache is not None:
+            self.cache.verify_root(min(rr.ttl for rr in root_soa))
 
     def run(self, target: str) -> TraceResult:
         started = now()
@@ -343,7 +390,7 @@ class Trace:
         apex_endpoint = ""
         try:
             with ThreadPoolExecutor(1, thread_name_prefix="trace-root") as pool:
-                root = pool.submit(self.bootstrap)
+                root = pool.submit(self.bootstrap, target)
                 try:
                     main: tuple | BudgetExceeded = self.walk(target, "NS", "main")
                 except BudgetExceeded as exc:

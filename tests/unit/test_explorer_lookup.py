@@ -73,7 +73,7 @@ class FakeTransport:
 
 class FakeWriter:
     def __init__(self):
-        self.records, self.queries, self.done = [], [], 0
+        self.records, self.queries, self.discovered, self.done = [], [], [], 0
         self.cancelled = threading.Event()
         self.lock = threading.Lock()
 
@@ -81,9 +81,15 @@ class FakeWriter:
         with self.lock:
             self.records.extend(rows)
 
-    def add_query(self, row):
+    def add_query(self, row, discovery=None):
         with self.lock:
             self.queries.append(row)
+            if discovery is not None:
+                self.discovered.append(discovery)
+
+    def add_discovery(self, entries):
+        with self.lock:
+            self.discovered.extend(entries)
 
     def item_done(self):
         with self.lock:
@@ -96,8 +102,8 @@ class FakeWalker:
         self.hosts = hosts or {}
         self.calls = []
 
-    def locate(self, name, parent, versions):
-        self.calls.append((name, parent))
+    def locate(self, name, mode, versions):
+        self.calls.append((name, mode))
         return self.located
 
     def host_addresses(self, host, versions):
@@ -115,13 +121,13 @@ def run(req, handler, walker=None, versions=("v4", "v6")):
 class Contract(unittest.TestCase):
     def test_bulk_lines_are_validated_one_by_one(self):
         req, rejected = request(["example.org", "", "# comment", "Example.ORG.", "8.8.8.8", "10.0.0.1", "bad..name",
-                                 "_dmarc.example.org", "localhost", "BÜCHER.de"], types=("a", "MX", "A"))
+                                 "_dmarc.example.org", "localhost", "BÜCHER.de", "224.0.0.1"], types=("a", "MX", "A"))
         self.assertEqual([(n["name"], n["ptr"]) for n in req["names"]], [
-            ("example.org.", False), ("8.8.8.8.in-addr.arpa.", True), ("_dmarc.example.org.", False),
-            ("xn--bcher-kva.de.", False)])
+            ("example.org.", False), ("8.8.8.8.in-addr.arpa.", True), ("1.0.0.10.in-addr.arpa.", True),
+            ("_dmarc.example.org.", False), ("localhost.", False), ("xn--bcher-kva.de.", False)])
         self.assertEqual(req["types"], ["A", "MX"])
-        self.assertEqual(req["total"], 2 + 1 + 2 + 2)
-        self.assertEqual([r["line"] for r in rejected], [6, 7, 9])
+        self.assertEqual(req["total"], 2 + 1 + 1 + 2 + 2 + 2)
+        self.assertEqual([r["line"] for r in rejected], [7, 11])
         self.assertEqual(req["servers"], {"mode": "resolver", "resolvers": [RESOLVERS[0]]})
 
     def test_request_wide_errors(self):
@@ -130,10 +136,10 @@ class Contract(unittest.TestCase):
             dict(types=("TXT",), qclass="CH", mode="authoritative"),
             dict(edns=False, do=True),
             dict(resolver="missing"),
-            dict(mode="custom", custom=["10.0.0.53"]),
+            dict(mode="custom", custom=["224.0.0.53"]),
             dict(mode="custom", custom=[" "]),
             dict(types=("FOO",)),
-            dict(ecs="10.1.0.0/16"),
+            dict(ecs="224.1.0.0/16"),
             dict(ecs="not-a-prefix"),
         ]
         for case in cases:
@@ -153,7 +159,7 @@ class Contract(unittest.TestCase):
 
     def test_no_valid_names_lists_every_rejected_line(self):
         with self.assertRaises(NoNames) as caught:
-            request(["192.168.1.1", "", "a..b"])
+            request(["224.0.0.1", "", "a..b"])
         self.assertEqual([r["line"] for r in caught.exception.rejected], [1, 3])
 
     def test_custom_servers_and_client_subnet_are_canonical(self):
@@ -168,17 +174,18 @@ class Contract(unittest.TestCase):
         def selected(**fields):
             return LookupBody(names=["example.org"], servers={"mode": "selected", **fields})
 
-        first, _ = normalize(selected(resolver_ids=["beta", "alpha", "alpha"], authoritative=True,
+        first, _ = normalize(selected(resolver_ids=["beta", "alpha", "alpha"], iterative=True, authoritative=True,
                                       parent=True, custom=["ns1.Example.NET"]), RESOLVERS)
-        second, _ = normalize(selected(resolver_ids=["alpha", "beta"], authoritative=True,
+        second, _ = normalize(selected(resolver_ids=["alpha", "beta"], iterative=True, authoritative=True,
                                        parent=True, custom=["ns1.example.net."]), RESOLVERS)
         self.assertEqual(first["servers"]["sources"], [
-            {"mode": "resolver", "resolvers": RESOLVERS}, {"mode": "authoritative"}, {"mode": "parent"},
+            {"mode": "resolver", "resolvers": RESOLVERS}, {"mode": "iterative"}, {"mode": "authoritative"},
+            {"mode": "parent"},
             {"mode": "custom", "custom": ["ns1.example.net."]},
         ])
         self.assertEqual(digest(first), digest(second))
         for fields, error in (({}, "at least one"), ({"resolver_ids": ["beta", "disabled"]}, "no longer enabled"),
-                              ({"resolver_ids": ["alpha"], "custom": ["10.0.0.53"]}, "public unicast")):
+                              ({"resolver_ids": ["alpha"], "custom": ["224.0.0.53"]}, "not a unicast")):
             with self.subTest(fields=fields), self.assertRaisesRegex(ContractError, error):
                 normalize(selected(**fields), RESOLVERS)
         with self.assertRaisesRegex(ContractError, "Class CH queries"):
@@ -306,12 +313,13 @@ class Engine(unittest.TestCase):
 
     def test_selected_sources_share_question_progress_and_keep_distinct_result_rows(self):
         req, _ = normalize(LookupBody(names=["example.org"], types=["A", "AAAA"],
-            servers={"mode": "selected", "resolver_ids": ["beta"], "authoritative": True, "parent": True,
+            servers={"mode": "selected", "resolver_ids": ["beta"], "iterative": True, "parent": True,
                      "custom": ["9.9.9.9"]}, options={"trace": True}), RESOLVERS)
 
         class Walker(FakeWalker):
-            def locate(self, name, parent, versions):
-                self.calls.append((name, parent))
+            def locate(self, name, mode, versions):
+                self.calls.append((name, mode))
+                parent = mode == "parent"
                 zone = "org." if parent else name
                 address = "8.8.4.4" if parent else "149.112.112.112"
                 return lookup.Located(zone=zone, destinations=[lookup.Destination("ns." + zone, address)],
@@ -319,15 +327,15 @@ class Engine(unittest.TestCase):
 
         walker = Walker()
         writer, transport = run(req, answer_a, walker)
-        self.assertEqual(walker.calls, [("example.org.", False), ("example.org.", True)])
+        self.assertEqual(walker.calls, [("example.org.", "iterative"), ("example.org.", "parent")])
         self.assertEqual(writer.done, 2)
         self.assertEqual(len(transport.sent), 8)
         self.assertEqual({a for _, a, _, _ in transport.sent}, {"1.1.1.1", "9.9.9.9", "149.112.112.112", "8.8.4.4"})
         self.assertEqual([(r["ord"], r["server_mode"]) for r in writer.queries if r["item"] == 0],
-                         [(0, "authoritative"), (1, "parent"), (2, "resolver"), (3, "custom"),
-                          (4, "authoritative"), (5, "parent")])
+                         [(0, "iterative"), (1, "parent"), (2, "resolver"), (3, "custom"),
+                          (4, "iterative"), (5, "parent")])
         self.assertEqual({r["server_mode"] for r in writer.queries if r["item"] == 1},
-                         {"resolver", "authoritative", "parent", "custom"})
+                         {"resolver", "iterative", "parent", "custom"})
 
     def test_first_server_only_is_applied_per_selected_source(self):
         req, _ = normalize(LookupBody(names=["example.org"], options={"only_first": True},
@@ -378,8 +386,8 @@ class Engine(unittest.TestCase):
         refused, _ = run(req, lambda kind, query, address: [reply(query, rcode=dns.rcode.REFUSED)])
         self.assertEqual((refused.queries[0]["rcode"], refused.queries[0]["error"]), ("REFUSED", None))
 
-    def test_authoritative_lookup_walks_and_writes_trace(self):
-        req, _ = request(["www.example.org"], types=("A", "AAAA"), mode="authoritative", trace=True)
+    def test_iterative_lookup_walks_and_writes_trace(self):
+        req, _ = request(["www.example.org"], types=("A", "AAAA"), mode="iterative", trace=True)
         located = lookup.Located(zone="example.org.", destinations=[
             lookup.Destination("ns1.example.org.", "8.8.8.8", "ns1.example.org.", "example.org."),
             lookup.Destination("ns1.example.org.", "2001:4860:4860::8888", "ns1.example.org.", "example.org."),
@@ -388,7 +396,7 @@ class Engine(unittest.TestCase):
                                records=[(1, "org.", 172800, "IN", "NS", "a0.org.")])])
         walker = FakeWalker(located)
         writer, transport = run(req, answer_a, walker, versions=("v4",))
-        self.assertEqual(walker.calls, [("www.example.org.", False)])
+        self.assertEqual(walker.calls, [("www.example.org.", "iterative")])
         self.assertEqual([(r["item"], r["ord"], r["step"]) for r in writer.queries],
                          [(0, 0, "trace"), (0, 1, "query"), (0, 2, "query"), (1, 0, "query"), (1, 1, "query")])
         self.assertEqual({a for _, a, _, _ in transport.sent}, {"8.8.8.8"})
@@ -396,20 +404,60 @@ class Engine(unittest.TestCase):
         self.assertEqual({(r["server_host"], r["error"]) for r in failed}, {("ns2.example.org.", "timeout")})
         self.assertEqual(writer.done, 2)
 
+    def test_authoritative_mode_uses_only_the_zone_apex_ns(self):
+        class Record:
+            def __init__(self, zone, value):
+                self.role, self.zone, self.value, self.parent_zone = "parent_ns", zone, value, "org."
+
+        class Attempt:
+            endpoint = "192.0.2.1"
+
+        class Trace:
+            def __init__(self, apex_ns):
+                self.apex_ns = apex_ns
+
+            def walk(self, name, kind, branch, live=False):
+                response = dns.message.make_response(dns.message.make_query(name, kind))
+                response.flags |= dns.flags.AA
+                response.answer.append(dns.rrset.from_text(
+                    "example.org.", 300, "IN", "SOA", "ns1.example.org. host.example.org. 1 60 60 60 60"))
+                return response, Attempt(), "example.org."
+
+            def snapshot(self):
+                return [Record("example.org.", "ns1.example.org."), Record("example.org.", "old.example.net.")]
+
+            def ask(self, name, kind, endpoints, branch):
+                response = dns.message.make_response(dns.message.make_query(name, kind))
+                if self.apex_ns:
+                    response.answer.append(dns.rrset.from_text(name, 300, "IN", "NS", *self.apex_ns))
+                return response, Attempt()
+
+        walker = lookup.TraceWalker()
+        apex = ["ns1.example.org.", "ns2.example.org."]
+        self.assertEqual(walker._servers(Trace(apex), "www.example.org.", "iterative"),
+                         ("example.org.", {"ns1.example.org.", "ns2.example.org.", "old.example.net."}))
+        self.assertEqual(walker._servers(Trace(apex), "www.example.org.", "authoritative"),
+                         ("example.org.", {"ns1.example.org.", "ns2.example.org."}))
+        with self.assertRaisesRegex(lookup.BudgetExceeded, "no_zone_ns"):
+            walker._servers(Trace([]), "www.example.org.", "authoritative")
+
     def test_parent_mode_reports_walk_errors_without_sending(self):
         req, _ = request(["org"], mode="parent")
         walker = FakeWalker(lookup.Located(zone=None, destinations=[], steps=[], error="root_has_no_parent"))
         writer, transport = run(req, answer_a, walker)
-        self.assertEqual(walker.calls, [("org.", True)])
+        self.assertEqual(walker.calls, [("org.", "parent")])
         self.assertEqual(transport.sent, [])
         self.assertEqual(writer.queries[0]["error"], "root_has_no_parent")
 
-    def test_private_destinations_are_never_queried(self):
+    def test_private_destinations_are_queried_but_multicast_is_not(self):
         req, _ = request(["example.org"], mode="custom", custom=["ns.example.net"])
         walker = FakeWalker(hosts={"ns.example.net.": (["10.0.0.53"], None)})
         writer, transport = run(req, answer_a, walker)
+        self.assertEqual(transport.sent, [("udp", "10.0.0.53", "example.org.", "A")])
+        walker = FakeWalker(hosts={"ns.example.net.": (["224.0.0.53"], None)})
+        writer, transport = run(req, answer_a, walker)
         self.assertEqual(transport.sent, [])
-        self.assertEqual(writer.queries[0]["error"], "unsafe_destination")
+        self.assertEqual(writer.queries[0]["error"], "non_unicast_destination")
 
     def test_cancelled_lookup_sends_nothing(self):
         req, _ = request(["example.org", "example.net"])
@@ -446,7 +494,7 @@ class LookupRoutes(unittest.TestCase):
     def test_options_list_types_modes_and_resolvers(self):
         data = self.client.get("/api/v1/lookup/options").json()
         self.assertIn("AXFR", data["types"])
-        self.assertEqual(data["modes"], ["resolver", "all", "authoritative", "parent", "custom", "selected"])
+        self.assertEqual(data["modes"], ["resolver", "all", "iterative", "authoritative", "parent", "custom", "selected"])
         self.assertEqual([r["id"] for r in data["resolvers"]], ["alpha", "beta"])
         self.assertTrue(data["defaults"]["rd"])
 
@@ -455,10 +503,10 @@ class LookupRoutes(unittest.TestCase):
         body = {"names": ["example.org"], "servers": {"mode": "resolver", "resolver": "alpha"}}
         self.assertEqual(self.client.post("/api/v1/lookups", json=body).status_code, 403)
         headers = {"X-GDO-CSRF": "1"}
-        bad = self.client.post("/api/v1/lookups", json={**body, "names": ["10.0.0.1", "a..b"]}, headers=headers)
+        bad = self.client.post("/api/v1/lookups", json={**body, "names": ["224.0.0.1", "a..b"]}, headers=headers)
         self.assertEqual(bad.status_code, 422)
         self.assertEqual([r["line"] for r in bad.json()["detail"]["rejected"]], [1, 2])
-        for extra in ({"servers": {"mode": "custom", "custom": ["127.0.0.1"]}}, {"options": {"port": 5353}},
+        for extra in ({"servers": {"mode": "custom", "custom": ["224.0.0.1"]}}, {"options": {"port": 5353}},
                       {"types": ["A"], "qclass": "HS"}, {"names": []}):
             with self.subTest(extra=extra):
                 self.assertEqual(self.client.post("/api/v1/lookups", json={**body, **extra}, headers=headers).status_code, 422)
@@ -470,10 +518,10 @@ class LookupRoutes(unittest.TestCase):
 
 
 class ResolverValidation(unittest.TestCase):
-    def test_only_public_unicast_addresses(self):
+    def test_only_unicast_addresses(self):
         self.assertEqual(admin._resolver_address(" 2606:4700:4700::1111 "), "2606:4700:4700::1111")
-        for value in ("10.0.0.1", "127.0.0.1", "192.0.2.1", "224.0.0.1", "fe80::1", "2001:db8::1", "::ffff:8.8.8.8",
-                      "dns.google", "8.8.8.8:53"):
+        self.assertEqual(admin._resolver_address("10.0.0.1"), "10.0.0.1")
+        for value in ("0.0.0.0", "224.0.0.1", "ff02::1", "::", "fe80::1%eth0", "dns.google", "8.8.8.8:53"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 admin._resolver_address(value)
 

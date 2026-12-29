@@ -20,8 +20,6 @@ def canonical_name(value: str, *, public: bool = False) -> str:
         pass
     else:
         raise HTTPException(422, "IP literals are not accepted")
-    if public and (fqdn.isdigit() or any(fqdn == s or fqdn.endswith("." + s) for s in (
-        "localhost", "local", "onion", "invalid", "test", "internal", "home.arpa", "example", "alt",
-    ))):
-        raise HTTPException(422, "Only public DNS names can be discovered")
+    if public and fqdn.isdigit():
+        raise HTTPException(422, "Enter a DNS name, not a number")
     return fqdn + "."

@@ -1,5 +1,7 @@
 import {useMemo, useState, type KeyboardEvent} from "react";
 import {sameName, type Check, type Detail, type Entity} from "./api";
+import {nameserverRelationshipHref} from "./relationshipLink";
+import {NetworkLink} from "./NetworkLink";
 import {ancestors, canon, ms, serverReport, type Level} from "./analysis";
 import {Findings, Grid} from "./ui";
 
@@ -231,8 +233,10 @@ function Selection({data, boxes, selected, report, open, select}: {
       <div><div className="eyebrow">Nameserver of {selected.zone}</div><h3>{selected.host}</h3>
         <p>Listed by {[r.parent && "the parent", r.child && "the child"].filter(Boolean).join(" and ") || "neither side"}
           {r.timing && <> · median response {ms(r.timing.median)}</>}</p></div>
+      <div className="actions"><NetworkLink entity={{kind: "nameserver", name: selected.host}} zone={selected.zone} label="Open in network"/>
       {!(current.kind === "nameserver" && sameName(current.name, selected.host)) &&
-        <button onClick={() => open({kind: "nameserver", name: selected.host})}>Open nameserver view</button>}</div>
+        <a href={nameserverRelationshipHref(selected.host, {zone: selected.zone,
+          role: r.parent === r.child ? undefined : r.parent ? "parent_ns" : "child_ns"}, data.snapshot.run_id)}>Open nameserver view</a>}</div></div>
       <Findings items={r.findings}/>
       <Grid id="graph-addresses" headers={["Address", "Family", "Source", "Outcome", "Response", "RCODE", "Flags", "SOA serial"]}
         rows={r.addresses.map(a => [a.ip, a.family, a.sources.join(", "), a.final?.outcome ?? "not sampled",
@@ -249,9 +253,11 @@ function Selection({data, boxes, selected, report, open, select}: {
       <h3>{b.name}</h3>
       <p>{b.parent ? <>{b.referral ? "Delegated from" : "Below"} <strong>{b.parent}</strong>{b.referral ? "" : " (no referral recorded)"} · </> : null}
         DNSSEC: {b.chain ? STATUS_TEXT[b.status] : "not validated (outside the target chain)"}</p></div>
+    <div className="actions">{b.kind !== "name" && <NetworkLink entity={{kind: b.kind === "host" ? "nameserver" : "zone", name: b.name}}
+      label="Open in network"/>}
     {b.kind !== "root" && !(sameName(current.name, b.name) && current.kind === (b.kind === "host" ? "nameserver" : "zone")) &&
-      <button onClick={() => open({kind: b.kind === "host" ? "nameserver" : "zone", name: b.name})}>
-        {b.kind === "host" ? "Open nameserver view" : "Open zone view"}</button>}</div>
+      (b.kind === "host" ? <a href={nameserverRelationshipHref(b.name, {}, data.snapshot.run_id)}>Open nameserver view</a> :
+        <button onClick={() => open({kind: "zone", name: b.name})}>Open zone view</button>)}</div></div>
     {checks.length > 0 && <Grid id="graph-checks" headers={["Check", "Verdict", "Reason"]} rows={checks.map(c => [c.kind, c.verdict, c.reason])} empty=""/>}
     {b.kind !== "host" && b.kind !== "name" && <Grid id="graph-nameservers" headers={["Nameserver", "Listed by", "Addresses", "Direct check"]}
       rows={hosts.map(h => {

@@ -22,7 +22,7 @@ class ZoneCsvTests(unittest.TestCase):
             (b"zone\n", "no zone rows"), (b"zone,tags,tags\n", "header"),
             (b"zone,schedule\n", "header"), (b"zone\n\xff", "UTF-8"),
             (f'zone\n"{CH}'.encode(), "line 2"), (f"zone\n{CH},extra".encode(), "line 2"),
-            (f"zone\n{CH}\nother.org.".encode(), "line 3: unsupported"),
+            (f"zone\n{CH}\n.".encode(), "line 3: unsupported"),
             (f"zone\n{CH_BARE}\n{CH_UPPER}".encode(), "line 3: duplicate"),
             (f"zone,expected_ns\n{CH},bad name".encode(), "line 2, expected_ns"),
             (f"zone,tags\n{CH},bad\x00tag".encode(), "line 2"),

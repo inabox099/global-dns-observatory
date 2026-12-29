@@ -1,16 +1,20 @@
 import {useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent, type ReactNode} from "react";
-import {api, HttpError, message, path, send, useRead, type LookupOptions, type LookupReceipt, type LookupRecord,
+import {api, HttpError, message, path, sameName, send, useRead, type LookupOptions, type LookupReceipt, type LookupRecord,
   type LookupRequest, type LookupRow, type LookupStatus, type PublicResolver, type QueryOptions, type Rejected, type ServerMode} from "./api";
 import {TableFrame} from "./ui";
+import {nameserverRelationshipHref} from "./relationshipLink";
+import {NetworkLink} from "./NetworkLink";
 
 const MODES: Record<ServerMode, [string, string]> = {
   resolver: ["Public resolver", "Ask the selected public resolvers."],
   all: ["All public resolvers", "Ask every listed resolver and compare their answers."],
-  authoritative: ["Authoritative", "Walk the delegation from the root and ask every nameserver of the name’s zone."],
+  iterative: ["Iterative", "Walk the delegation from the root and ask every nameserver found for the name’s zone."],
+  authoritative: ["Authoritative", "Walk from the root, then ask only the nameservers in the zone’s own NS records."],
   parent: ["Parent zone", "Ask the parent zone’s nameservers, which publish the delegation NS, DS and glue."],
   custom: ["Custom nameservers", "Ask nameservers you choose: public IP addresses or host names, port 53 only."],
 };
-const OTHER_SOURCES = ["authoritative", "parent", "custom"] as const;
+const OTHER_SOURCES = ["iterative", "authoritative", "parent", "custom"] as const;
+const WALKED: ServerMode[] = ["iterative", "authoritative", "parent"];
 type OtherSource = typeof OTHER_SOURCES[number];
 const FLAGS: [keyof QueryOptions, string, string][] = [
   ["rd", "Recursion desired (RD)", "Ask the server to recurse. Authoritative servers ignore it."],
@@ -21,7 +25,7 @@ const FLAGS: [keyof QueryOptions, string, string][] = [
   ["nsid", "NSID", "Ask the server to identify which instance answered."],
   ["cookie", "Cookie", "Send a DNS client cookie."],
   ["tcp", "TCP only", "Skip UDP and query over TCP."],
-  ["trace", "Show trace", "With authoritative or parent servers, list every step of the walk from the root."],
+  ["trace", "Show trace", "With iterative, authoritative or parent servers, list every step of the walk from the root."],
   ["only_first", "First server only", "Ask only the first server from each selected source."],
   ["all_addresses", "Every address", "Ask each IPv4 and IPv6 address of a server, not just the first one."],
 ];
@@ -103,7 +107,6 @@ export function tidy(text: string): string[] {
 
 const lines = (text: string) => text.split(/\r?\n/).filter(l => l.trim() && !l.trim().startsWith("#")).length;
 const discoverHref = (name: string) => `#${new URLSearchParams({q: name})}`;
-const nameserverHref = (name: string) => `#${new URLSearchParams({kind: "nameserver", name})}`;
 
 function initialDraft(options: LookupOptions): Draft {
   const resolverDefault = defaultResolver(options.resolvers);
@@ -135,7 +138,7 @@ export function LookupView({id}: {id: string | null}) {
   const options = read?.data;
   return <>
     <div className="eyebrow">Live DNS queries</div><h1>DNS lookup</h1>
-    <p className="intro">Query public resolvers, a name’s authoritative or parent nameservers, or servers you choose. Paste
+    <p className="intro">Query public resolvers, a name’s nameservers (found iteratively, from its own NS records, or at its parent), or servers you choose. Paste
       or upload any number of names for a bulk lookup, then open any name in zone or nameserver discovery.</p>
     {read?.error ? <p className="alert" role="alert">Lookup options unavailable: {read.error}</p> :
       !options ? <p role="status">Loading lookup options…</p> : <Lookup options={options} id={id}/>}
@@ -188,7 +191,7 @@ function Lookup({options, id}: {options: LookupOptions; id: string | null}) {
     try {
       const result = await send<LookupReceipt>("lookups", "POST", {
         names: splitLines(text), types: draft.types, qclass: draft.qclass,
-        servers: {mode: "selected", resolver_ids: draft.resolverIds, authoritative, parent, custom},
+        servers: {mode: "selected", resolver_ids: draft.resolverIds, iterative, authoritative, parent, custom},
         options: {...o, ecs: o.ecs?.trim() || null, trace: walked && o.trace},
       });
       setReceipt(result); setRejected(result.rejected);
@@ -223,8 +226,9 @@ function Lookup({options, id}: {options: LookupOptions; id: string | null}) {
     update({types});
   }
   const count = lines(text), ch = draft.qclass === "CH";
-  const authoritative = draft.sources.includes("authoritative"), parent = draft.sources.includes("parent");
-  const walked = authoritative || parent, customEnabled = draft.sources.includes("custom");
+  const iterative = draft.sources.includes("iterative"), authoritative = draft.sources.includes("authoritative");
+  const parent = draft.sources.includes("parent");
+  const walked = iterative || authoritative || parent, customEnabled = draft.sources.includes("custom");
   const custom = customEnabled ? draft.custom.split(/[\s,]+/).filter(Boolean) : [];
   const hasServers = draft.resolverIds.length > 0 || walked || custom.length > 0;
   const allResolvers = draft.resolverIds.length === options.resolvers.length;
@@ -515,8 +519,10 @@ function Results({id, status, finished, add}: {id: string; status: LookupStatus;
   const sources = serverSources(status.request.servers), mixed = sources.length > 1;
   const multi = mixed || sources.some(s => s.mode !== "resolver" || (s.resolvers?.length ?? 0) > 1)
     || status.request.options.all_addresses;
-  const walked = sources.some(s => s.mode === "authoritative" || s.mode === "parent");
+  const walked = sources.some(s => WALKED.includes(s.mode));
   return <section className="lookup-results" aria-label="Lookup answers">
+    {status.summary?.discovery_queued?.length ? <p className="hint">Zone discovery queued for{" "}
+      {status.summary.discovery_queued.join(", ")}. Explorer publishes the zone only if a separate trace confirms it.</p> : null}
     <div className="result-tools">
       <label className="query">Filter<input type="search" value={query} placeholder="name, server, address or record data"
         onChange={e => setQuery(e.target.value)}/></label>
@@ -546,13 +552,19 @@ function Results({id, status, finished, add}: {id: string; status: LookupStatus;
   </section>;
 }
 
-function NameLink({name, kind = "name", add}: {name: string; kind?: "name" | "nameserver"; add?: Add}) {
-  if (name === "." || !name) return <>{name || "."}</>;
-  return <span className="name-link"><a href={kind === "nameserver" ? nameserverHref(name) : discoverHref(name)}
-    title={kind === "nameserver" ? `Open ${name} in nameserver discovery` : `Open ${name} in zone or nameserver discovery`}>{name}</a>
-    {add && <button type="button" className="add-name" aria-label={`Add ${name} to the lookup`} title="Add to the lookup form"
+function NameLink({name, kind = "name", add, zone, network}: {
+  name: string; kind?: "name" | "nameserver"; add?: Add; zone?: string; network?: "zone" | "nameserver";
+}) {
+  if (!name) return <>.</>;
+  return <span className="name-link">{name === "." ? name :
+    <a href={kind === "nameserver" ? nameserverRelationshipHref(name, {zone}) : discoverHref(name)}
+      title={kind === "nameserver" ? `Open recorded relationships for ${name}` : `Open ${name} in zone or nameserver discovery`}>{name}</a>}
+    {network && (name !== "." || network === "zone") && <NetworkLink entity={{kind: network, name}} zone={zone}/>}
+    {add && name !== "." && <button type="button" className="add-name" aria-label={`Add ${name} to the lookup`} title="Add to the lookup form"
       onClick={() => add(name)}>+</button>}</span>;
 }
+
+const isDnsNs = (record: LookupRecord) => record.type === "NS" && record.class === "IN";
 
 function Rdata({record, add}: {record: LookupRecord; add: Add}) {
   const target = TARGETS[record.type];
@@ -560,7 +572,8 @@ function Rdata({record, add}: {record: LookupRecord; add: Add}) {
   const parts = record.rdata.split(" ");
   const [index, kind] = target;
   if (index >= parts.length || !parts[index].endsWith(".")) return <>{record.rdata}</>;
-  return <>{parts.slice(0, index).map(p => `${p} `).join("")}<NameLink name={parts[index]} kind={kind} add={add}/>
+  return <>{parts.slice(0, index).map(p => `${p} `).join("")}<NameLink name={parts[index]} kind={kind} add={add}
+    zone={isDnsNs(record) ? record.owner : undefined} network={isDnsNs(record) ? "nameserver" : undefined}/>
     {parts.length > index + 1 && ` ${parts.slice(index + 1).join(" ")}`}</>;
 }
 
@@ -584,7 +597,7 @@ function Records({id, row, add}: {id: string; row: LookupRow; add: Add}) {
   return <>{records.map((r, i) => {
     const heading = r.section !== section ? <div className="dig-comment">;; {SECTIONS[r.section]} SECTION:</div> : null;
     section = r.section;
-    return <div key={i}>{heading}<div className="rr"><NameLink name={r.owner} add={add}/>{`\t${r.ttl}\t${r.class}\t${r.type}\t`}
+    return <div key={i}>{heading}<div className="rr"><NameLink name={r.owner} add={add} network={isDnsNs(r) ? "zone" : undefined}/>{`\t${r.ttl}\t${r.class}\t${r.type}\t`}
       <Rdata record={r} add={add}/></div></div>;
   })}
     {more && <div className="dig-comment">;; {counted(row.record_count - records.length, "more record")} ·{" "}
@@ -595,7 +608,8 @@ function Records({id, row, add}: {id: string; row: LookupRow; add: Add}) {
 
 function serverLabel(row: LookupRow, mixed: boolean): ReactNode {
   return <>{mixed && <><small className="badge">{MODES[row.server_mode][0]}</small>{" "}</>}
-    {row.server_host ? <NameLink name={row.server_host} kind="nameserver"/> : row.server_label}
+    {row.server_host ? <NameLink name={row.server_host} kind="nameserver" zone={row.zone ?? undefined}
+      network={WALKED.includes(row.server_mode) ? "nameserver" : undefined}/> : row.server_label}
     {row.server_host && row.server_label && row.server_label !== row.server_host && ` (${row.server_label})`}
     {row.address && ` ${row.address}`}</>;
 }
@@ -604,7 +618,7 @@ function Header({row, mixed}: {row: LookupRow; mixed: boolean}) {
   const edns = row.edns;
   return <>
     <div className="dig-comment">;; {row.step === "trace" ? "trace " : ""}{row.name} {row.qclass} {row.qtype} @ {serverLabel(row, mixed)}
-      {row.zone && <> · zone <NameLink name={row.zone}/></>}</div>
+      {row.zone && <> · zone <NameLink name={row.zone} network="zone"/></>}</div>
     {row.error ? <div className="dig-comment dig-error">;; {row.rcode ? `status: ${row.rcode} · ` : ""}error: {row.error}
       {row.elapsed_ms != null && ` · ${Math.round(row.elapsed_ms)} ms`}</div> :
       <div className="dig-comment">;; status: <strong>{row.rcode}</strong>{row.flags && `, flags: ${row.flags}`}
@@ -641,7 +655,8 @@ function ResultTable({rows, add, mixed}: {rows: LookupRow[]; add: Add; mixed: bo
     <tbody>{rows.map(row => {
       const answers = row.records.filter(r => r.section === 0);
       return <tr key={`${row.item}.${row.ord}`} className={row.step === "trace" ? "trace-row" : undefined}>
-        <td><NameLink name={row.name} add={add}/>{row.step === "trace" && <small> trace</small>}</td><td>{row.qtype}</td>
+        <td><NameLink name={row.name} add={add} network={answers.some(r => isDnsNs(r) && sameName(r.owner, row.name)) ? "zone" : undefined}/>
+          {row.step === "trace" && <small> trace</small>}</td><td>{row.qtype}</td>
         <td>{serverLabel(row, mixed)}</td>
         <td><span className={`badge outcome-${row.error ? "error" : row.rcode === "NOERROR" ? "ok" : "warn"}`}>
           {row.error ? row.error : row.rcode}</span></td>

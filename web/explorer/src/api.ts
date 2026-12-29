@@ -213,7 +213,7 @@ export interface QueryOptions {
   ecs: string | null; tcp: boolean; timeout: number; retries: number; family: "any" | "v4" | "v6"; trace: boolean;
   only_first: boolean; all_addresses: boolean;
 }
-export type ServerMode = "resolver" | "all" | "authoritative" | "parent" | "custom";
+export type ServerMode = "resolver" | "all" | "iterative" | "authoritative" | "parent" | "custom";
 export interface PublicResolver {id: string; label: string; addresses: string[]}
 export type LookupServerSource = {mode: ServerMode; resolvers?: PublicResolver[]; custom?: string[]};
 export interface LookupOptions {
@@ -230,7 +230,7 @@ export interface LookupStatus {
   cancel_requested: boolean; request: LookupRequest; name_count: number;
   progress: {items_done: number; items_total: number; queries: number} | null;
   summary: {outcomes?: Record<string, number>; queries?: number; records?: number; differing_items?: number;
-    reason: string; finished_at?: string} | null;
+    reason: string; finished_at?: string; discovery_queued?: string[]} | null;
 }
 export interface Rejected {line: number; input: string; reason: string}
 export interface LookupReceipt {id: string; state: string; total: number; names: number; rejected: Rejected[];

@@ -29,19 +29,20 @@ def listing(extra=(), count=450, header=HEADER, include_com=True):
 
 
 class TargetTests(unittest.TestCase):
-    def test_only_primary_and_sweep_tld_names_are_allowed(self):
+    def test_primary_sweep_and_public_names_are_allowed(self):
         label = SWEEP_LABEL
         for name in (PRIMARY_TARGET, PRIMARY_TARGET.rstrip(".").upper(), f"{label}.xyz.", f"{label}.xn--p1ai.",
-                     f"{label}.co-op."):
+                     f"{label}.co-op.", "other.org.", "com.", f"www.{PRIMARY_TARGET}", f"not{label}.com.",
+                     "8.8.8.8.in-addr.arpa.", f"{label}.", "localhost.", "printer.local.", "router.home.arpa.",
+                     "10.in-addr.arpa.", "1.168.192.in-addr.arpa."):
             self.assertTrue(is_allowed_target(name), name)
-        for name in ("other.org.", f"{label}.example.com.", f"www.{PRIMARY_TARGET}", f"not{label}.com.", f"{label}.",
-                     f"{label}..com.", f"{label}.-bad.", f"{label}.bad-.", f"{label}.under_score.", ""):
+        for name in (".", f"{label}..com.", f"{label}.-bad.", f"{label}.bad-.", f"{label}.under_score.",
+                     ""):
             self.assertFalse(is_allowed_target(name), name)
 
     def test_custom_primary_target_stays_allowed_beside_sweep_zones(self):
         self.assertTrue(is_allowed_target("fixture.", "fixture."))
         self.assertTrue(is_allowed_target(sweep_zone("test"), "fixture."))
-        self.assertFalse(is_allowed_target("fixture.", PRIMARY_TARGET))
 
     def test_sweep_zone_is_the_sweep_label_under_the_tld(self):
         self.assertEqual(sweep_zone("XYZ"), f"{SWEEP_LABEL}.xyz.")
@@ -174,7 +175,7 @@ class SweepCommandTests(unittest.TestCase):
     def test_start_requests_a_sweep_for_the_scheduler_instead_of_fetching_anything(self):
         code, out, store = self.run_cli("start")
         self.assertEqual(code, 0)
-        store.request_sweep.assert_called_once_with("dsn", trace_allowance=64, window_size=4)
+        store.request_sweep.assert_called_once_with("dsn", trace_allowance=None, window_size=4)
         store.start_sweep.assert_not_called()
         self.assertIn(f"sweep_id={self.SWEEP_ID} state=pending", out)
         self.assertIn("scheduler fetches the latest IANA list", out)
@@ -217,11 +218,10 @@ class SweepCommandTests(unittest.TestCase):
 class BudgetTests(unittest.TestCase):
     def test_reservations_are_provisional_and_scale_with_the_probe(self):
         self.assertEqual(db.reservation("dns_trace", 64), 64)
-        self.assertEqual(db.reservation("dns_trace"), db.DEFAULT_ALLOWANCE)
+        self.assertIsNone(db.reservation("dns_trace"))
         self.assertEqual(db.reservation("rdap_enrich", 64), db.RDAP_ALLOWANCE)
         self.assertEqual(db.reservation("ns_rate_limit"), db.RATE_LIMIT_ALLOWANCE)
         self.assertEqual(db.reservation("mx_lookup", 64), db.DEFAULT_ALLOWANCE)
-        self.assertLess(db.reservation("dns_trace", 64) * 2 + db.RDAP_ALLOWANCE, db.DAILY_ATTEMPT_BUDGET)
 
     def test_attempts_used_prefers_sends_for_rate_limit_results(self):
         stamp = now()

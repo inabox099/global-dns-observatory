@@ -18,7 +18,7 @@ class PublicExplorerAPI(unittest.TestCase):
         self.assertEqual(canonical_name("."), ".")
 
     def test_public_submit_rejects_non_names_and_policy_parameters(self):
-        for value in ("127.0.0.1", "::1", "localhost.", "server.home.arpa.", "x:53", "https://example.net",
+        for value in ("127.0.0.1", "::1", "x:53", "https://example.net",
                       "a..b", "foo..", "bad\\046name.net.", "*.net."):
             with self.subTest(value=value):
                 self.assertEqual(self.client.post("/api/v1/discoveries", json={"name": value, "kind": "zone"}).status_code, 422)
@@ -42,9 +42,8 @@ class PublicExplorerAPI(unittest.TestCase):
         rdap_run.assert_called_once_with(name="www.xn--bcher-kva.de.")
 
     @patch("apps.explorer_api.store.submit", side_effect=AssertionError("unexpected submission"))
-    def test_rdap_rejects_root_private_names_and_extra_fields(self, _submit):
-        for value in (".", "localhost.", "server.home.arpa.", "1.0.0.127.in-addr.arpa.", "127.0.0.1",
-                      "https://example.net", "foo.."):
+    def test_rdap_rejects_root_malformed_names_and_extra_fields(self, _submit):
+        for value in (".", "127.0.0.1", "https://example.net", "foo..", "a..b.local."):
             with self.subTest(value=value):
                 self.assertEqual(self.client.post("/api/v1/rdap/discoveries", json={"name": value}).status_code, 422)
                 self.assertEqual(self.client.get("/api/v1/rdap", params={"name": value}).status_code, 422)

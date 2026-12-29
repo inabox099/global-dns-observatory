@@ -1,5 +1,7 @@
 import type {ReactNode} from "react";
-import {sameName, type Detail, type Entity} from "./api";
+import {sameName, type Detail} from "./api";
+import {nameserverRelationshipHref} from "./relationshipLink";
+import {NetworkLink} from "./NetworkLink";
 import {ancestors, canon, ms, zoneReport} from "./analysis";
 import {HEALTH_LABELS, SCORE_FORMULA, specification, type HealthStatus} from "./health";
 import {alg} from "./healthProbes";
@@ -8,7 +10,7 @@ import {Grid, Nsid} from "./ui";
 
 const fact = (label: string, value: ReactNode) => <div key={label}><dt>{label}</dt><dd>{value ?? "—"}</dd></div>;
 
-export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity) => void; showTests: (query: string) => void}) {
+export function Summary({data, showTests}: {data: Detail; showTests: (query: string) => void}) {
   const zone = canon(data.snapshot.entity.name);
   const health = data.health;
   if (!health) return <p role="status">A health summary is not available for this snapshot.</p>;
@@ -86,7 +88,9 @@ export function Summary({data, open, showTests}: {data: Detail; open: (e: Entity
     <h3>Nameservers</h3>
     <Grid id="summary-nameservers" headers={["Nameserver", "Listed by", "IPv4", "IPv6", "Median response", "NSID", "Status"]} empty="No NS listings were observed for this zone."
       rows={report.servers.map(s => [
-        <button type="button" className="link" onClick={() => open({kind: "nameserver", name: s.host})}>{s.host}</button>,
+        <><a className="link" href={nameserverRelationshipHref(s.host,
+          {zone, role: s.parent === s.child ? undefined : s.parent ? "parent_ns" : "child_ns"}, data.snapshot.run_id)}>{s.host}</a>
+          <NetworkLink entity={{kind: "nameserver", name: s.host}} zone={zone}/></>,
         [s.parent && "parent", s.child && "child"].filter(Boolean).join(", ") || null,
         s.addresses.filter(a => a.family === "IPv4").map(a => a.ip).join(", ") || null,
         s.addresses.filter(a => a.family === "IPv6").map(a => a.ip).join(", ") || null,

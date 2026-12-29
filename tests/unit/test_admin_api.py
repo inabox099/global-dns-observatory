@@ -86,6 +86,21 @@ class AdminApiTests(AdminApiCase):
         self.assertEqual(response.status_code, 200)
         preview.assert_called_once_with(mock.ANY, CH, 8, group)
 
+    def test_referral_cache_accepts_never_off_and_seconds(self):
+        self.assertEqual(self.login().status_code, 200)
+        headers = {"Origin": "http://localhost", "X-CSRF-Token": self.client.get(API + "/session").json()["csrf_token"]}
+        with mock.patch("apps.admin_api.main.admin.set_referral_cache") as update:
+            for seconds in (-1, 0, 900):
+                response = self.client.put(API + "/referral-cache", json={"revision": 8, "seconds": seconds},
+                                           headers=headers)
+                self.assertEqual(response.status_code, 200)
+                update.assert_called_with(mock.ANY, 8, seconds)
+            for invalid in (-2, 1.5, "60", 31_536_001):
+                response = self.client.put(API + "/referral-cache", json={"revision": 8, "seconds": invalid},
+                                           headers=headers)
+                self.assertEqual(response.status_code, 422, invalid)
+            self.assertEqual(update.call_count, 3)
+
     def test_csv_import_auth_validation_and_source_head(self):
         path = API + "/inventory/admin/import"
         headers = {"Origin": "http://localhost", "Content-Type": "text/csv"}
@@ -96,7 +111,7 @@ class AdminApiTests(AdminApiCase):
         headers["X-CSRF-Token"] = token
         head = uuid4()
         with mock.patch("apps.admin_api.main.admin.import_entries", return_value={"added": 1, "skipped": 0}) as store:
-            invalid = self.client.post(path, headers=headers, content=csv+b"other.org\n")
+            invalid = self.client.post(path, headers=headers, content=csv+b"bad..name\n")
             self.assertEqual(invalid.status_code, 422)
             self.assertIn("line 3", invalid.json()["detail"])
             self.assertEqual(self.client.post(path, headers=headers, content=b"x"*65537).status_code, 413)
@@ -183,7 +198,7 @@ class PolicyApiTests(AdminApiCase):
             response = self.client.post(API + "/policy/preview", json=self.draft(revision, []), headers=headers)
             stale = self.client.post(API + "/policy/preview", json=self.draft("0" * 64, []), headers=headers)
             invalid = self.client.post(API + "/policy/preview", headers=headers,
-                                       json=self.draft(revision, [{**self.GRANT, "zone": "other.org."}]))
+                                       json=self.draft(revision, [self.GRANT, self.GRANT]))
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["changes"]["removed"], [self.GRANT])
         self.assertEqual(response.json()["impact"], {"schedules": 1, "live_tasks": 2})
@@ -191,7 +206,7 @@ class PolicyApiTests(AdminApiCase):
         impact.assert_called_once_with(mock.ANY, [self.GRANT])
         self.assertEqual(stale.status_code, 409)
         self.assertEqual(invalid.status_code, 422)
-        self.assertIn(f"only {PRIMARY_TARGET}", invalid.json()["detail"])
+        self.assertIn("duplicate", invalid.json()["detail"])
 
     def test_save_requires_editing_password_and_attestation(self):
         headers = self.headers()

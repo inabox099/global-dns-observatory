@@ -1,5 +1,6 @@
 import base64
 import ipaddress
+import math
 import socket
 import threading
 import time
@@ -59,7 +60,7 @@ class Adapter:
     """Sends probes without pacing; one multithreaded presolv engine carries every concurrent query."""
 
     def __init__(
-        self, deadline: float, limit: int = 128,
+        self, deadline: float = math.inf, limit: int | None = None,
         fixture_endpoint: tuple[str, int] | None = None,
         callback: Callable[[Attempt], None] | None = None,
         *,
@@ -104,10 +105,13 @@ class Adapter:
         return probe
 
     def destination_port(self, endpoint: str) -> int:
-        ip = ipaddress.ip_address(endpoint)
+        try:
+            ip = ipaddress.ip_address(endpoint)
+        except ValueError:
+            raise BudgetExceeded(f"non_unicast_endpoint:{endpoint}") from None
         port = self.fixture_endpoint[1] if self.fixture_endpoint else 53
-        if not ip.is_global and self.fixture_endpoint != (endpoint, port):
-            raise BudgetExceeded(f"unsafe_endpoint:{endpoint}")
+        if ip.is_multicast or ip.is_unspecified or getattr(ip, "scope_id", None):
+            raise BudgetExceeded(f"non_unicast_endpoint:{endpoint}")
         return port
 
     def reserve_send(self, endpoint: str) -> float:
@@ -115,7 +119,7 @@ class Adapter:
         with self._lock:
             if self.exhausted:
                 raise BudgetExceeded(self.exhausted)
-            if self._reserved >= self.limit:
+            if self.limit is not None and self._reserved >= self.limit:
                 self.exhausted = "query_budget"
                 raise BudgetExceeded("query_budget")
             remaining = self.deadline - time.monotonic()

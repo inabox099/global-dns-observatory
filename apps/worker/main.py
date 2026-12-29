@@ -1,8 +1,10 @@
 import asyncio
 import json
 import logging
+import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from collections.abc import Callable
@@ -14,6 +16,7 @@ from global_dns_observatory.contracts.models import (
     Attempt, DNSContentResult, Event, Manifest, ProbeResult, RateLimitResult, RecursionResult, Task, TransferResult, now,
 )
 from global_dns_observatory.probes.dns_trace.adapter import Adapter, reachable_versions
+from global_dns_observatory.probes.dns_trace.referral_cache import configure
 from global_dns_observatory.probes.dns_trace.trace import Trace, root_addresses
 from global_dns_observatory.probes.dns_content import run_dns_content
 from global_dns_observatory.probes.policy_config import (
@@ -26,7 +29,7 @@ from global_dns_observatory.probes.resolver_behavior import run_resolver_behavio
 from global_dns_observatory.probes.zone_transfer import run_transfer
 from global_dns_observatory.probes.registry import POLICY_PROBE_TYPES, is_content_probe, is_protocol_probe
 from global_dns_observatory.transport.rabbitmq.broker import open_channel, publish
-from global_dns_observatory.settings import rabbitmq_url
+from global_dns_observatory.settings import rabbitmq_url, worker_concurrency
 from global_dns_observatory.sweep.targets import is_allowed_target
 
 
@@ -121,7 +124,7 @@ def execute_probe(task: Task, adapter: Adapter, roots: list[str], config: Policy
         return run_rdap(task)
     scope = task.policy_scope
     if scope is None:
-        return Trace(adapter, roots, reachable_versions()).run(task.target)
+        return Trace(adapter, roots, reachable_versions(), configure(task.referral_cache_seconds)).run(task.target)
     if is_protocol_probe(scope.probe_type):
         # DNS protocol checks need no grant; admission already limited them to published nameservers.
         try:
@@ -156,7 +159,9 @@ def denied_result(task: Task) -> ProbeResult:
 async def serve() -> None:
     startup = uuid4()
     consumed = set()
-    connection, channel = await open_channel(rabbitmq_url())
+    concurrency = worker_concurrency()
+    asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=concurrency + 4))
+    connection, channel = await open_channel(rabbitmq_url(), prefetch=concurrency)
     roots = root_addresses(Path(os.environ.get("ROOT_HINTS", "config/root-hints.txt")))
     async with connection:
         async def heartbeat() -> None:
@@ -167,82 +172,97 @@ async def serve() -> None:
                 Path("/tmp/gdo-ready").touch()
                 await asyncio.sleep(5)
 
-        async def consume() -> None:
+        async def handle(message) -> None:
+            try:
+                if len(message.body) > 1024 * 1024:
+                    raise ValueError("Task exceeds 1 MiB")
+                task = Task.model_validate_json(message.body)
+            except (ValidationError, ValueError) as exc:
+                logging.error("Quarantined invalid task: %s", exc)
+                await publish(channel, "gdo.quarantine", message.body[:1024 * 1024], str(uuid4()))
+                await message.ack()
+                return
+            # Workers share the queue, so a grant addressed to another live worker is run here too.
+            if task.expires_at <= now() or task.execution_id in consumed:
+                logging.warning("Ignoring stale/consumed execution grant %s", task.execution_id)
+                await message.ack()
+                return
+            if not is_allowed_target(task.target):
+                logging.error("Quarantined disallowed target: %s", task.target)
+                await publish(channel, "gdo.quarantine", message.body, str(task.execution_id))
+                await message.ack()
+                return
+            consumed.add(task.execution_id)
+            await publish(channel, "gdo.lifecycle", json.dumps({
+                "startup_id": str(startup), "sent_at": now().isoformat(),
+                "execution_id": str(task.execution_id),
+            }).encode(), str(uuid4()))
+            members = {}
+            loop = asyncio.get_running_loop()
+
+            async def send(event: Event) -> None:
+                await publish(channel, "gdo.results", event.encoded(), str(event.event_id))
+                members[str(event.event_id)] = event.digest()
+
+            def on_attempt(attempt: Attempt) -> None:
+                event = Event.for_task(task, kind="attempt", attempt=attempt)
+                asyncio.run_coroutine_threadsafe(send(event), loop).result(timeout=25)
+
+            remaining = (task.expires_at - now()).total_seconds()
+            config = None
+            if task.policy_scope:
+                try:
+                    config = load_policy_config(policy_config_path())
+                except PolicyDenied as exc:
+                    logging.warning("Policy unavailable for %s: %s", task.execution_id, exc)
+                    config = PolicyConfig()
+            budget, emit_attempts = task.max_attempts, True
+            if task.policy_scope and task.policy_scope.probe_type == "ns_rate_limit" and config:
+                try:
+                    plan = rate_limit_plan(task.policy_scope.endpoint, task.target, config)
+                    budget = plan_budget(plan)
+                    # Staircase sends are recorded in the embedded evidence, not as per-attempt bus events.
+                    emit_attempts = False
+                except PolicyDenied:
+                    pass  # execute_probe denies with a not_run result
+            # A trace runs until it finishes; the grant's expiry only bounds when it may start.
+            deadline = math.inf if task.probe_type == "dns_trace" else time.monotonic() + max(0, remaining)
+            adapter = Adapter(deadline, budget,
+                              callback=on_attempt if emit_attempts else None)
+            try:
+                result = await asyncio.to_thread(execute_grant, task, adapter, roots, config)
+            except PolicyDenied as exc:
+                logging.warning("Quarantined policy grant %s: %s", task.execution_id, exc)
+                await publish(channel, "gdo.quarantine", message.body, str(task.execution_id))
+                result = denied_result(task)
+            finally:
+                adapter.close()
+            result_event = Event.for_task(task, kind="result", result=result)
+            await send(result_event)
+            finished = Event.for_task(task, kind="finished", manifest=Manifest(
+                members=members, result_event_id=result_event.event_id,
+            ))
+            await publish(channel, "gdo.results", finished.encoded(), str(finished.event_id))
+            await message.ack()
+
+        async def consume(group: asyncio.TaskGroup) -> None:
             await asyncio.sleep(1)
+            slots = asyncio.Semaphore(concurrency)
             queue = await channel.get_queue("gdo.tasks")
+
+            async def run(message) -> None:
+                try:
+                    await handle(message)
+                finally:
+                    slots.release()
+
             async with queue.iterator() as messages:
                 async for message in messages:
-                    try:
-                        if len(message.body) > 1024 * 1024:
-                            raise ValueError("Task exceeds 1 MiB")
-                        task = Task.model_validate_json(message.body)
-                    except (ValidationError, ValueError) as exc:
-                        logging.error("Quarantined invalid task: %s", exc)
-                        await publish(channel, "gdo.quarantine", message.body[:1024 * 1024], str(uuid4()))
-                        await message.ack()
-                        continue
-                    if task.worker_startup != startup or task.expires_at <= now() or task.execution_id in consumed:
-                        logging.warning("Ignoring stale/consumed execution grant %s", task.execution_id)
-                        await message.ack()
-                        continue
-                    if not is_allowed_target(task.target):
-                        logging.error("Quarantined disallowed target: %s", task.target)
-                        await publish(channel, "gdo.quarantine", message.body, str(task.execution_id))
-                        await message.ack()
-                        continue
-                    consumed.add(task.execution_id)
-                    await publish(channel, "gdo.lifecycle", json.dumps({
-                        "startup_id": str(startup), "sent_at": now().isoformat(),
-                        "execution_id": str(task.execution_id),
-                    }).encode(), str(uuid4()))
-                    members = {}
-                    loop = asyncio.get_running_loop()
-
-                    async def send(event: Event) -> None:
-                        await publish(channel, "gdo.results", event.encoded(), str(event.event_id))
-                        members[str(event.event_id)] = event.digest()
-
-                    def on_attempt(attempt: Attempt) -> None:
-                        event = Event.for_task(task, kind="attempt", attempt=attempt)
-                        asyncio.run_coroutine_threadsafe(send(event), loop).result(timeout=25)
-
-                    remaining = (task.expires_at - now()).total_seconds()
-                    config = None
-                    if task.policy_scope:
-                        try:
-                            config = load_policy_config(policy_config_path())
-                        except PolicyDenied as exc:
-                            logging.warning("Policy unavailable for %s: %s", task.execution_id, exc)
-                            config = PolicyConfig()
-                    budget, emit_attempts = task.max_attempts, True
-                    if task.policy_scope and task.policy_scope.probe_type == "ns_rate_limit" and config:
-                        try:
-                            plan = rate_limit_plan(task.policy_scope.endpoint, task.target, config)
-                            budget = plan_budget(plan)
-                            # Staircase sends are recorded in the embedded evidence, not as per-attempt bus events.
-                            emit_attempts = False
-                        except PolicyDenied:
-                            pass  # execute_probe denies with a not_run result
-                    adapter = Adapter(time.monotonic() + max(0, remaining), budget,
-                                      callback=on_attempt if emit_attempts else None)
-                    try:
-                        result = await asyncio.to_thread(execute_grant, task, adapter, roots, config)
-                    except PolicyDenied as exc:
-                        logging.warning("Quarantined policy grant %s: %s", task.execution_id, exc)
-                        await publish(channel, "gdo.quarantine", message.body, str(task.execution_id))
-                        result = denied_result(task)
-                    finally:
-                        adapter.close()
-                    result_event = Event.for_task(task, kind="result", result=result)
-                    await send(result_event)
-                    finished = Event.for_task(task, kind="finished", manifest=Manifest(
-                        members=members, result_event_id=result_event.event_id,
-                    ))
-                    await publish(channel, "gdo.results", finished.encoded(), str(finished.event_id))
-                    await message.ack()
+                    await slots.acquire()
+                    group.create_task(run(message))
         async with asyncio.TaskGroup() as group:
             group.create_task(heartbeat())
-            group.create_task(consume())
+            group.create_task(consume(group))
 
 
 def main() -> int:

@@ -16,7 +16,7 @@ export interface InitialProbe {
   probe_type:string; choices:Scope[]; blocked:string|null; rate_limit:{max_sends:number;max_seconds:number}|null
 }
 export interface Config {
-  revision:number; paused:boolean; total:number; zones:Zone[]; groups:Group[]; sources:Source[];
+  revision:number; paused:boolean; referral_cache_seconds:number; total:number; zones:Zone[]; groups:Group[]; sources:Source[];
   probes:{probe_type:string; recurring:boolean; requires_endpoint:boolean; protocol:boolean}[]
 }
 export interface RunNowResult { task_id:string; already_active:boolean; task_ids:string[]; queued:number; active:number }

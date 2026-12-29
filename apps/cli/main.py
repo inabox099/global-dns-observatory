@@ -75,7 +75,7 @@ def render_sweep(report: dict) -> str:
                else "IANA list not stored yet")
     lines = [
         f"Sweep {sweep['sweep_id']} [{sweep['state']}] {listing}, "
-        f"trace allowance {sweep['trace_allowance']}, window {sweep['window_size']}",
+        f"trace allowance {sweep['trace_allowance'] or 'unlimited'}, window {sweep['window_size']}",
     ]
     if sweep["state"] == "pending":
         lines.append(f"The scheduler fetches the latest IANA list (attempt {sweep['refresh_attempts']} of "
@@ -167,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
                             help="Start now from the latest already stored list, without fetching")
     start_from.add_argument("--list-version", type=int, metavar="VERSION_ID",
                             help="Start now from this stored list version_id, without fetching")
-    sweep_start.add_argument("--trace-allowance", type=int, default=64, help="Attempts reserved per trace (8-128)")
+    sweep_start.add_argument("--trace-allowance", type=int, default=None, help="Attempts allowed per trace (unlimited when omitted)")
     sweep_start.add_argument("--window", type=int, default=4, help="Sweep tasks kept outstanding (1-16)")
     for name, text in (("status", "Show sweep progress"), ("report", "Summarize sweep results")):
         reporter = sweep.add_parser(name, help=text)
@@ -235,7 +235,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         target = canonical(args.target)
         if not is_allowed_target(target, settings.target):
-            raise ValueError(f"Only {settings.target} and {SWEEP_LABEL}.<tld>. targets are permitted")
+            raise ValueError(f"{target} is not a public DNS name")
         scope = None
         probe_definition = definition(args.type)
         if not probe_definition.requires_endpoint:

@@ -48,7 +48,7 @@ class AdminConfigurationTests(unittest.TestCase):
             self.assertEqual(c.execute("SELECT count(*) AS n FROM gdo_admin.timer").fetchone()["n"], 0)
         cfg = admin.config(self.admin_dsn)
         admin.create_group(self.admin_dsn, cfg["revision"], "Swiss")
-        group = admin.config(self.admin_dsn)["groups"][0]
+        group = next(g for g in admin.config(self.admin_dsn)["groups"] if g["name"] == "Swiss")
         admin.edit_group(self.admin_dsn, group["id"], admin.config(self.admin_dsn)["revision"], "Swiss",
                          {"rdap_enrich": 60, "dns_trace": 120})
         rev = admin.config(self.admin_dsn)["revision"]
@@ -130,8 +130,8 @@ class AdminConfigurationTests(unittest.TestCase):
             admin.import_entries(self.admin_dsn, "manual-test", old, [InventoryEntry(zone=bare("be"))])
         with self.assertRaisesRegex(ValueError, "manual sources"):
             admin.import_entries(self.admin_dsn, "iana-test", None, incoming)
-        with self.assertRaisesRegex(ValueError, "Unsupported inventory target"):
-            admin.import_entries(self.admin_dsn, "manual-test", new, [InventoryEntry(zone=bare("be")), InventoryEntry(zone="x.test")])
+        with self.assertRaisesRegex(ValueError, "must be well-formed DNS names"):
+            admin.import_entries(self.admin_dsn, "manual-test", new, [InventoryEntry(zone=bare("be")), InventoryEntry(zone="x_y.test")])
         self.assertEqual(head(), new)
         ch = admin.config(self.admin_dsn, CH_BARE.upper())
         self.assertEqual((ch["total"], ch["zones"][0]["sources"]), (1, ["iana-test", "manual-test"]))
@@ -142,6 +142,17 @@ class AdminConfigurationTests(unittest.TestCase):
         with db.connect(self.dsn) as c:
             self.assertEqual(c.execute("SELECT count(*) AS n FROM observatory.source_revision").fetchone()["n"], 3)
             self.assertEqual(c.execute("SELECT count(*) AS n FROM observatory.probe_task").fetchone()["n"], 0)
+
+    def test_referral_cache_setting_is_revisioned_and_visible_to_explorer(self):
+        config = admin.config(self.admin_dsn)
+        self.assertEqual(config["referral_cache_seconds"], 3600)
+        admin.set_referral_cache(self.admin_dsn, config["revision"], -1)
+        with self.assertRaises(admin.Conflict):
+            admin.set_referral_cache(self.admin_dsn, config["revision"], 0)
+        self.assertEqual(admin.config(self.admin_dsn)["referral_cache_seconds"], -1)
+        with db.connect(self.dsn) as c:
+            row = c.execute("SELECT referral_cache_seconds FROM gdo_explorer.trace_settings").fetchone()
+        self.assertEqual(row["referral_cache_seconds"], -1)
 
     def test_run_now_reuses_live_manual_run_without_changing_cadence(self):
         zone = CH

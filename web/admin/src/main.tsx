@@ -1,7 +1,7 @@
 import React,{useEffect,useState} from 'react'
 import {createRoot} from 'react-dom/client'
 import {api,ApiError,url,type AuthorizeRequest,type Config,type Detail,type Preview,type PreviewMembership,type PreviewResult,type RunInitial,type RunNow,type RunNowResult,type Save,type Source} from './api'
-import {GroupEditor,InitialDiscovery,InventoryEditor,ZoneEditor} from './editors'
+import {GroupEditor,InitialDiscovery,InventoryEditor,ReferralCacheEditor,ZoneEditor} from './editors'
 import {CsvImport,pageSize,ZoneTable} from './ZoneInventory'
 import {PolicyManager} from './Policy'
 import {ResolverManager} from './Resolvers'
@@ -76,6 +76,7 @@ function Console() {
     {!cfg?<p>Loading configuration&hellip;</p>:<fieldset disabled={busy}><legend>Operator controls</legend>
     <section><h2>Recurring scheduler</h2><p>{cfg.paused?'Paused':'Enabled'} &middot; CLI and whole-IANA sweep are independent.</p>
       <button onClick={()=>void save('/recurrence','PUT',{revision:cfg.revision,paused:!cfg.paused})}>{cfg.paused?'Resume recurrence':'Pause recurrence'}</button></section>
+    <ReferralCacheEditor key={'cache:'+cfg.revision} cfg={cfg} save={save}/>
     <section><h2>Scheduling groups</h2><form onSubmit={e=>{e.preventDefault();void save('/groups','POST',{revision:cfg.revision,name:group})}}>
       <label>New group name <input required maxLength={100} value={group} onChange={e=>groupName(e.target.value)}/></label><button>Create group</button></form>
       {cfg.groups.map(g=><GroupEditor key={g.id+':'+cfg.revision} g={g} cfg={cfg} save={save} preview={preview}/>)}</section>

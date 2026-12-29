@@ -408,6 +408,53 @@ class ExplorerIntegration(unittest.TestCase):
             with connect(admin_dsn) as conn:
                 conn.execute("DELETE FROM observatory.probe_task WHERE task_id=%s", (task_id,))
 
+    @unittest.skipUnless(os.getenv("EXPLORER_TEST_ADMIN_DSN"), "requires isolated database owner to read the queue")
+    def test_discovery_evidence_is_queued_for_the_observatory_but_not_stored_with_the_run(self):
+        from apps.explorer_api import worker
+        name = f"q-{uuid4().hex}.net."
+        observation = {"v": 1, "qname": "www." + name, "qtype": "A", "rcode": 3, "aa": True, "rd": False,
+                       "chain": [], "answer_types": [], "answer_soa": [], "auth_soa": [name], "auth_ns": []}
+        entries = [{"key": str(uuid4()), "source_mode": "explorer_trace", "observed_at": "2026-01-15T12:00:00Z",
+                    "observation": observation},
+                   {"key": "bad key", "source_mode": "explorer_trace", "observed_at": "2026-01-15T12:00:00Z",
+                    "observation": observation}]
+        payload = {"result": {"target": name, "finished_at": "2026-01-15T12:00:00Z", "completeness": "partial",
+                              "records": [], "reason": "deadline"},
+                   "attempts": [], "dnssec": {"status": "indeterminate", "reason": "deadline"}}
+        with patch.dict(os.environ, EXPLORER_DSN=os.environ["EXPLORER_TEST_API_DSN"], EXPLORER_RATE_KEY=uuid4().hex):
+            started = TestClient(main.app).post("/api/v1/discoveries", json={"name": name, "kind": "zone"})
+        self.assertEqual(started.status_code, 202, started.text)
+        job = started.json()["id"]
+        admin_dsn = os.environ["EXPLORER_TEST_ADMIN_DSN"]
+        try:
+            # One invalid entry rejects the batch, but the run itself is still stored.
+            with patch.dict(os.environ, EXPLORER_DSN=os.environ["EXPLORER_TEST_WORKER_DSN"]), \
+                    patch.object(worker, "collect", return_value={**payload, "_discovery": entries}), \
+                    patch.object(worker, "score", return_value=False):
+                self.assertTrue(worker.work_one())
+            with connect(admin_dsn) as conn:
+                row = conn.execute("SELECT state,payload FROM gdo_explorer.job WHERE id=%s", (job,)).fetchone()
+                self.assertEqual(row["state"], "partial")
+                self.assertNotIn("_discovery", row["payload"])
+                self.assertIsNone(conn.execute("SELECT 1 FROM observatory.response_observation WHERE source_key "
+                                               "LIKE %s", (f"explorer:{job}:%",)).fetchone())
+                conn.execute("DELETE FROM gdo_explorer.member WHERE run_id=%s", (job,))
+                conn.execute("UPDATE gdo_explorer.job SET state='queued' WHERE id=%s", (job,))
+            with patch.dict(os.environ, EXPLORER_DSN=os.environ["EXPLORER_TEST_WORKER_DSN"]), \
+                    patch.object(worker, "collect", return_value={**payload, "_discovery": entries[:1]}), \
+                    patch.object(worker, "score", return_value=False):
+                self.assertTrue(worker.work_one())
+            with connect(admin_dsn) as conn:
+                queued = conn.execute("SELECT source_key,source_mode,observation FROM observatory.response_observation "
+                                      "WHERE source_key LIKE %s", (f"explorer:{job}:%",)).fetchall()
+                self.assertEqual(queued, [{"source_key": f"explorer:{job}:{entries[0]['key']}",
+                                           "source_mode": "explorer_trace", "observation": observation}])
+        finally:
+            with connect(admin_dsn) as conn:
+                conn.execute("DELETE FROM observatory.response_observation WHERE source_key LIKE %s",
+                             (f"explorer:{job}:%",))
+                conn.execute("DELETE FROM gdo_explorer.job WHERE id=%s", (job,))
+
     def test_submit_discover_read_and_refresh(self):
         from apps.explorer_api import worker
         name = f"z-{uuid4().hex}.net."

@@ -108,6 +108,8 @@ class Lookup(unittest.TestCase):
             return route.fulfill(status=404, json=dict(detail="Lookup not found; results are kept for 30 days"))
         if rest == "search":
             return route.fulfill(json=dict(items=[dict(kind="zone", name=ZONE)] if params["q"] == ZONE else []))
+        if rest == "analytics/relationship-network":
+            return route.fulfill(json=base.network_fixture(params))
         if rest in ("zones", "nameservers"):
             kind = "zone" if rest == "zones" else "nameserver"
             data = detail(kind, params["name"], params.get("run_id", "latest"))
@@ -282,7 +284,21 @@ class Lookup(unittest.TestCase):
         expect(answers.get_by_role("article", name=f"{ZONE} NS")).to_contain_text("same answer from 2 servers")
         expect(www.get_by_role("link", name=ZONE).first).to_have_attribute("href", f"#q={ZONE}")
         ns = answers.get_by_role("article", name=f"{ZONE} NS").get_by_role("link", name=NS).first
-        expect(ns).to_have_attribute("href", f"#kind=nameserver&name={NS}")
+        target = f"#kind=nameserver&name={NS}&section=relationships&zone={ZONE}"
+        expect(ns).to_have_attribute("href", target)
+        graph_target = f"#view=relationship-network&kind=nameserver&name={NS}&zone={ZONE}"
+        graph_link = answers.get_by_role("article", name=f"{ZONE} NS").get_by_role(
+            "link", name=f"Network: {NS} in Relationship Network").first
+        expect(graph_link).to_have_attribute("href", graph_target)
+        graph_link.click()
+        expect(self.page.get_by_role("heading", name=f"Nameserver: {NS}", exact=True)).to_be_visible()
+        expect(self.page.get_by_role("img", name="DNS relationship network: 2 nodes, 2 edges")).to_be_visible()
+        self.page.go_back()
+        expect(answers.get_by_role("article", name=f"{ZONE} NS")).to_be_visible()
+        ns.click()
+        expect(self.page.locator(".relationship-match")).to_have_count(3)
+        self.page.go_back()
+        expect(answers.get_by_role("article", name=f"{ZONE} NS")).to_be_visible()
 
         answers.get_by_role("button", name="NXDOMAIN 1").click()
         expect(answers.get_by_role("article")).to_have_count(1)
@@ -298,8 +314,12 @@ class Lookup(unittest.TestCase):
         answers.get_by_role("button", name=f"Add {NS} to the lookup").first.click()
         expect(self.names()).to_have_value(f"www.example.org\nmail.example.org\nmissing.example.org\n{NS}")
 
-        table.get_by_role("link", name=NS).first.click()
-        expect(self.page.get_by_role("tab", name="Addresses")).to_be_visible()
+        ns_table = table.get_by_role("row").filter(has_text=ZONE).get_by_role("link", name=NS).first
+        expect(ns_table).to_have_attribute("href", target)
+        expect(table.get_by_role("link", name=f"Network: {NS} in Relationship Network").first).to_have_attribute("href", graph_target)
+        ns_table.click()
+        expect(self.page.get_by_role("tab", name="Delegation graph")).to_have_attribute("aria-selected", "true")
+        expect(self.page.locator(".relationship-match").first).to_be_focused()
         self.page.go_back()
         expect(self.page.get_by_role("region", name="Lookup answers").get_by_role("table")).to_be_visible()
         self.page.get_by_role("region", name="Lookup answers").get_by_role("link", name=ZONE).first.click()

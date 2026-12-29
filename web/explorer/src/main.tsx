@@ -3,24 +3,32 @@ import {createRoot} from "react-dom/client";
 import {api, message, path, sameName, send, useRead, type Detail, type Entity, type Job, type Kind, type Me, type Snapshot} from "./api";
 import {LookupView} from "./Lookup";
 import {AccountMenu, InviteView, SignIn} from "./Account";
+import {Statistics, ZoneMap} from "./Analytics";
 import {ManagedView} from "./Managed";
 import {GraphTab, Observations, ServerView, Validation, ZoneServers} from "./Evidence";
 import {Tests} from "./Health";
 import {Summary} from "./Summary";
 import {Registration} from "./Registration";
+import {RelationshipNetwork} from "./RelationshipNetwork";
+import {NetworkLink, networkOverview} from "./NetworkLink";
 import {Grid} from "./ui";
+import {relationshipFocus, type RelationshipFocus} from "./relationshipLink";
 import "./style.css";
 
-type Selection = Entity & {run_id?: string};
+type Selection = Entity & {run_id?: string; stored?: boolean; relationship?: RelationshipFocus};
 function selection(): Selection | null {
   const p = new URLSearchParams(location.hash.slice(1)), kind = p.get("kind"), name = p.get("name");
-  return (kind === "zone" || kind === "nameserver") && name ? {kind,name,run_id:p.get("run_id") || undefined} : null;
+  return (kind === "zone" || kind === "nameserver") && name ? {kind,name,run_id:p.get("run_id") || undefined,
+    stored:p.get("stored") === "1", relationship:kind === "nameserver" ? relationshipFocus(p) : undefined} : null;
 }
-type Page = {view: "managed"; org: string | null} | {view: "invite"; token: string} | {view: "lookup"; id: string | null} | null;
+type Page = {view: "managed"; org: string | null} | {view: "invite"; token: string} |
+  {view: "lookup"; id: string | null} | {view: "statistics"} |
+  {view: "zone-map" | "relationship-network"; params: URLSearchParams} | null;
 function page(): Page {
   const p = new URLSearchParams(location.hash.slice(1)), invite = p.get("invite"), view = p.get("view");
   return invite ? {view: "invite", token: invite} : view === "managed" ? {view: "managed", org: p.get("org")} :
-    view === "lookup" ? {view: "lookup", id: p.get("id")} : null;
+    view === "lookup" ? {view: "lookup", id: p.get("id")} : view === "statistics" ? {view} :
+    view === "zone-map" || view === "relationship-network" ? {view, params: p} : null;
 }
 /** `#q=name` opens a stored observation, or discovers the name as a zone and, below an apex, as a nameserver. */
 const requested = () => new URLSearchParams(location.hash.slice(1)).get("q")?.trim() || null;
@@ -67,9 +75,9 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
   const data = read?.data;
   const tabs = kind === "zone" ? ["Summary","Delegation graph","Tests","Nameservers","DNSSEC","RDAP","Evidence","History"] :
     ["Addresses","Timings","Configuration","Zones","Delegation graph","DNSSEC","Evidence","History"];
-  const [tab,setTab] = useState(tabs[0]);
+  const [tab,setTab] = useState(selected.relationship ? "Delegation graph" : tabs[0]);
   const [testQuery,setTestQuery] = useState("");
-  const missing = read?.status === 404 && !run_id, started = useRef(false);
+  const missing = read?.status === 404 && !run_id && !selected.stored && !selected.relationship, started = useRef(false);
   useEffect(() => {
     // A link to a name without stored evidence starts discovery once instead of showing an error.
     if (missing && !started.current) {started.current = true; discover({kind,name});}
@@ -82,9 +90,12 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
   }
   return <section className="snapshot"><div className="snapshot-head"><div><div className="eyebrow">{kind} / {run_id ? "Pinned snapshot" : "Latest snapshot"}</div><h2>{data?.snapshot.entity.name ?? name}</h2></div>
     <div className="actions">{kind === "zone" && me?.user && data && <AddToOrg me={me} zone={data.snapshot.entity.name}/>}
+      <NetworkLink entity={data?.snapshot.entity ?? selected} zone={selected.relationship?.zone} label="Open in network"/>
       {run_id && <button onClick={() => go({kind,name})}>View latest</button>}
       <button disabled={busy} onClick={() => discover({kind,name})}>{data ? "Rediscover" : "Discover now"}</button></div></div>
     {missing ? <p className="empty">No stored observation of {name} as a {kind} yet; discovering it from the root.</p> :
+      read?.status === 404 && selected.relationship ? <p className="empty" role="status">No stored nameserver snapshot
+        {run_id ? " in this run" : ""} for {name}. {run_id ? "Try View latest or Discover now." : "Use Discover now to collect one."}</p> :
       read?.error ? <p role="alert">Could not load snapshot: {read.error}</p> : !data ? <p role="status">Loading snapshot…</p> : <>
       <dl className="meta"><div><dt>Completeness</dt><dd>{data.snapshot.completeness}</dd></div><div><dt>Observed at</dt><dd>{data.snapshot.observed_at}</dd></div>
         <div><dt>DNSSEC</dt><dd>{data.dnssec.status}</dd></div><div><dt>Run ID</dt><dd>{data.snapshot.run_id}</dd></div></dl>
@@ -95,11 +106,11 @@ function SnapshotView({selected,busy,discover,me}: {selected: Selection; busy: b
           if (next !== undefined) {e.preventDefault(); activate(next);}
         }}>{t}</button>)}</div>
       <section id="panel" role="tabpanel" aria-labelledby={`tab-${tabs.indexOf(tab)}`} tabIndex={0}>
-        {tab === "Delegation graph" ? <GraphTab data={data} open={e => go({...e,run_id:data.snapshot.run_id})}/> : tab === "DNSSEC" ? <Validation data={data}/> :
-          tab === "Summary" ? <Summary data={data} open={e => go({...e,run_id:data.snapshot.run_id})} showTests={showTests}/> :
+        {tab === "Delegation graph" ? <GraphTab data={data} focus={selected.relationship} open={e => go({...e,run_id:data.snapshot.run_id})}/> : tab === "DNSSEC" ? <Validation data={data}/> :
+          tab === "Summary" ? <Summary data={data} showTests={showTests}/> :
           tab === "Tests" ? <Tests data={data} query={testQuery} setQuery={setTestQuery}/> :
           tab === "RDAP" ? <Registration name={data.snapshot.entity.name} observation={data.rdap}/> :
-          tab === "Nameservers" ? <ZoneServers data={data} zone={data.snapshot.entity.name} open={e => go({...e,run_id:data.snapshot.run_id})}/> :
+          tab === "Nameservers" ? <ZoneServers data={data} zone={data.snapshot.entity.name}/> :
           tab === "Evidence" ? <Observations data={data}/> : tab === "History" ? <History snapshot={data.snapshot}/> : <ServerView tab={tab} data={data} open={e => go({...e,run_id:data.snapshot.run_id})}/>}
       </section></>}
   </section>;
@@ -193,12 +204,19 @@ function App() {
   const matches = search?.data?.items;
   const signedIn = () => {setSigningIn(false); refreshMe();};
   const lookupPage = current?.view === "lookup";
+  const statisticsPage = current?.view === "statistics", mapPage = current?.view === "zone-map";
+  const networkPage = current?.view === "relationship-network";
   return <><header><div className="mast"><a className="home" href="#"><span className="mark" aria-hidden="true">◎</span> DNS Observatory <span className="divider">/</span><span className="section-name">{lookupPage ? "DNS lookup" : "Explorer"}</span></a>
     <nav className="sections" aria-label="Sections"><a href="#" aria-current={!lookupPage && !current ? "page" : undefined}>Explorer</a>
+      <a href="#view=statistics" aria-current={statisticsPage ? "page" : undefined}>Statistics</a>
+      <a href="#view=zone-map" aria-current={mapPage ? "page" : undefined}>Zone Map</a>
+      <a href={networkOverview} aria-current={networkPage ? "page" : undefined}>Relationship Network</a>
       <a href="#view=lookup" aria-current={lookupPage ? "page" : undefined}>DNS lookup</a></nav>
     <AccountMenu me={me} managed={current?.view === "managed"} signIn={() => setSigningIn(true)} signedOut={() => {refreshMe(); if (current?.view === "managed") location.hash = "";}}/></div></header>
-    <main>{signingIn && !me?.user && lookupPage ? <section className="snapshot"><SignIn onDone={signedIn}/><button onClick={() => setSigningIn(false)}>Cancel</button></section> :
-      lookupPage ? <LookupView id={current.id}/> : <><div className="eyebrow">Public observations</div><h1>DNS explorer</h1>
+    <main>{signingIn && !me?.user && (lookupPage || statisticsPage || mapPage || networkPage) ? <section className="snapshot"><SignIn onDone={signedIn}/><button onClick={() => setSigningIn(false)}>Cancel</button></section> :
+      lookupPage ? <LookupView id={current.id}/> : statisticsPage ? <Statistics/> : mapPage ? <ZoneMap params={current.params}/> :
+      networkPage ? <RelationshipNetwork params={current.params}/> :
+      <><div className="eyebrow">Public observations</div><h1>DNS explorer</h1>
       <p className="intro">Follow a delegation, inspect a nameserver, or revisit an earlier observation.</p>
       <section className="searchbox"><form role="search" onSubmit={e => {e.preventDefault(); if(name) void lookup(name);}}>
         <label className="query">DNS name<input type="search" value={query} required maxLength={255} spellCheck={false} autoComplete="off" placeholder="example.org. or ns1.example.org."

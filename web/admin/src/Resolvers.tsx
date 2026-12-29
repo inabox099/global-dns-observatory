@@ -39,7 +39,7 @@ export function ResolverManager({csrf,onError}:{csrf:string;onError:(e:unknown)=
   if(!list) return <section><h2>Public resolvers</h2><p>Loading resolvers&hellip;</p></section>
   const body=(d:Draft)=>({revision:list.revision,label:d.label,addresses:split(d.addresses),enabled:d.enabled,position:d.position})
   return <section><h2>Public resolvers</h2>
-    <p>Recursive resolvers offered by the Explorer DNS lookup page. Only public unicast addresses are accepted;
+    <p>Recursive resolvers offered by the Explorer DNS lookup page. Any unicast address is accepted, private ranges included;
       lookups always use port 53. Disabled resolvers are hidden from the Explorer.</p>
     {note && <p role="status">{note}</p>}
     <div className="table-scroll"><table className="resolvers"><thead><tr><th>Order</th><th>Id</th><th>Label</th><th>Addresses</th><th>Status</th><th/></tr></thead>

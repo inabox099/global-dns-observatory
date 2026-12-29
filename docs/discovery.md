@@ -91,7 +91,7 @@ Entries contain zone names with optional expectations, not hand-entered nameserv
 - Apply runs in one PostgreSQL transaction and records the file digest, optional VCS revision, actor, and time as a source revision.
 - The file replaces the complete entry set for its `source`. A removed entry withdraws that source's support, but the zone, evidence, and history remain. Other manual sources or derivations may still support the name.
 - Reapplying an unchanged file is a no-op. Reapplying an older file records a new revision.
-- Manual candidates are admitted at distance 0. Malformed and special-use names are still rejected ([§5](#5-admission-policy)).
+- Manual candidates are admitted at distance 0. Malformed names are still rejected ([§5](#5-admission-policy)).
 - An `expected_ns` mismatch is a discrepancy finding, not a failed verification.
 - If several active manual sources name the same zone, preserve their expectations separately and use the shortest requested refresh interval. Their discovery permissions remain path-specific; do not merge them into more permissive settings.
 
@@ -124,6 +124,40 @@ A parent referral already establishes a delegation at its child name. For `deleg
 
 The Public Suffix List may be used to prioritize or group names, with its dataset version recorded. It is never zone-boundary evidence.
 
+### Response-apex discovery (`response_apex`, version 1)
+
+The `discovery` service (`observatory-discovery`) inventories zone apexes that a single stored DNS response proves on its own. There is no review step: each new apex is admitted (`admitted` candidate, `admit` decision by `response_apex:1`), added to the core inventory as a manual entry of source `discovery:response_apex`, placed in the **Discovered zones** admin group (daily `dns_trace` timer, due immediately), and recorded in `gdo_explorer.discovered_zone` so the Explorer re-traces and publishes it daily. The service itself sends no DNS queries; the timer and the Explorer schedule do. Withdrawing the source's entry or disabling the `discovery:response_apex` inventory source stops core inventory additions without affecting other sources.
+
+Producers queue responses in the same transaction that stores them. Only responses received after the rule was deployed are queued; there is no backfill.
+
+| Source mode | Responses | Lane |
+|---|---|---|
+| `core` | Every exchange of an accepted observatory execution (traces and policy probes) | trusted |
+| `explorer_trace` | Explorer zone/nameserver traces, lookup delegation walks, and lookup queries to servers found by the `authoritative` or `parent` walk | trusted |
+| `explorer_user` | Lookup queries to user-entered `custom` servers | user |
+
+Explorer `resolver`/`all` lookups and Explorer conformance probes are not queued. Conformance probes query only the traced zone, which the trace itself already evidences.
+
+A response is used only if it matches its query (ID and question), has exactly one IN question with opcode QUERY, is not truncated, has rcode NOERROR or NXDOMAIN, is not a zone transfer, and has at most 64 RRsets in the answer and authority sections. The CNAME chain from the question is followed only within the response; a branch, loop or unrelated CNAME discards the response. The rule then yields at most one claim:
+
+| Basis | Evidence | Claimed apex |
+|---|---|---|
+| `soa_answer` | Authoritative (AA) answer to an SOA question, with the SOA at the alias-followed name | That name |
+| `soa_negative` | Authoritative NXDOMAIN or NODATA with exactly one authority SOA owner at or above the alias-followed name | The SOA owner (never the nonexistent name) |
+| `referral` | Non-authoritative NOERROR to a query with RD clear, with no answer and no SOA, and every authority NS sharing one owner at or above the question | The NS owner |
+
+The root is never claimed. Bare RDATA targets (MX, NS hostnames, SOA MNAME), NS answers, glue, authority NS in authoritative answers, AD bits and the Public Suffix List are not evidence; `record_target` and `ns_host` remain the way to follow those names.
+
+For each claim the worker applies, in order:
+
+1. the active policy's `scope_filters` (malformed names and the root, plus any excluded namespaces and the operator deny list and allow suffixes, all matched on label boundaries; policy version 2 excludes no namespaces or private reverse zones) — `rejected`;
+2. an existing `zone` row with that name, whatever its status or tracking state — `known`;
+3. an existing candidate, which is left unchanged — `duplicate`;
+4. a candidate still `pending_review` or `deferred` (from before auto-admission) is admitted and inventoried — `admitted`;
+5. a new `admitted` candidate with an `admit` decision by actor `response_apex:1`, inventoried as above — `added`.
+
+There are no daily allowances. On each pass the worker also admits up to 100 older `pending_review`/`deferred` candidates that `response_apex:1` proposed. Each candidate keeps one provenance row per rule version, source mode and basis with its first response, first subject, first/last time and sighting count, so a zone's user-lane-only support stays visible.
+
 ### Outside the MVP
 
 | Rule or adapter | Proposed names | Constraints |
@@ -149,7 +183,7 @@ Admission is evaluated whenever a candidate is created, gains or loses a derivat
 
 ### Decision order
 
-1. **Scope filter:** accept public DNS names, including delegated subdomains and the root. Reject malformed names, local-only/special-use namespaces (including `localhost.`, `local.`, `invalid.`, `test.`, `example.`, `onion.`, `alt.`, `home.arpa.`), and locally served reverse zones for private or reserved ranges. Use a versioned exclusion list with DNS-label-boundary matching. Also reject names covered by the operator deny list; an optional allow list can restrict suffixes. Check every learned endpoint against the destination policy in [spec.md](spec.md#8-dns-implementation-and-safety), including inline dependencies. An approval does not bypass these filters.
+1. **Scope filter:** accept every well-formed DNS name below the root, including special-use namespaces (`localhost.`, `local.`, `home.arpa.`, ...) and reverse zones for private or reserved ranges. Reject malformed names and the root. The active policy (version 2, [0027](../deploy/postgres/migrations/0027_remove_safety_limits.sql)) has an empty `namespaces` exclusion list; an operator may add suffixes again, matched on DNS label boundaries. Also reject names covered by the operator deny list; an optional allow list can restrict suffixes. Check every learned endpoint against the destination policy in [spec.md](spec.md#8-dns-implementation-and-safety), including inline dependencies. An approval does not bypass these filters.
 2. **Explicit decisions and per-entry overrides:** an operator rejection remains effective until explicitly changed; a new observation alone cannot reopen it. Scope-filter rejections can be reconsidered only after a policy change. A manual path with `follow_references: false` cannot admit references, even through dependency zones. Record the derivation without granting permission.
 3. **Automatic admission:** admit manual candidates, or candidates with an eligible manual-rooted path satisfying both `reference_distance <= auto_admit_distance` (1) and `dependency_depth <= max_dependency_depth` (3). An operator approval admits that exact candidate, not its descendants; promotion into the manual file is required to make a new distance-0 expansion root.
 4. **Review:** place remaining in-scope candidates in `pending_review`.
@@ -165,10 +199,10 @@ These are conservative initial limits, tunable through a validated, versioned po
 |---|---|
 | Outstanding candidate-verification tasks | 100 queued plus running across the deployment; defer additional candidates without creating tasks. |
 | New non-manual admissions | 100 distinct candidate names per UTC calendar day, including operator-approved candidates and observed cuts admitted directly for refresh. Count before scheduling, not after a successful zone result; repeated deliveries or refreshes do not count as new admissions. Manual entries are exempt only from this growth limit. |
-| Daily DNS allowance | 10,000 network attempts per UTC calendar day across manual verification, discovery, retries, inventory refreshes, and controlled rate experiments. DNS errors, timeouts, address branches, alternate endpoints, TCP fallback, and experiment sends consume reserved allowance. Dispatch reserves a per-probe allowance (128 for a trace, the sweep's `trace_allowance` for a sweep trace, 12 for RDAP, 4096 for a rate experiment); an accepted result lowers the reservation to the attempts it proved, and an unreconciled execution keeps its full reservation. |
+| Daily DNS allowance | 10,000 network attempts per UTC calendar day across manual verification, discovery, retries, inventory refreshes, and controlled rate experiments. DNS errors, timeouts, address branches, alternate endpoints, TCP fallback, and experiment sends consume reserved allowance. Dispatch reserves a per-probe allowance (none for a trace unless its sweep sets `trace_allowance`, 12 for RDAP, 4096 for a rate experiment); an accepted result lowers the reservation to the attempts it proved, and an unreconciled execution keeps its full reservation. |
 | Worker concurrency | One local worker process, up to 4 simultaneous traces. Additional worker processes may be enabled only with a deployment-wide shared limiter; they must not multiply these limits. |
 | Send rate / in-flight requests | At most 5 attempts/second globally and 1 attempt/second per destination IP, without accumulated bursts; at most 1 outstanding request per destination IP across all traces, ports, and transports. |
-| Per trace | At most 128 attempts, 120 seconds elapsed, 32 referral hops, and 8 nested address-dependency levels. Per-attempt timeout is 2 seconds, with at most one retry of the same query/endpoint/transport; TCP fallback is separately counted. |
+| Per trace | No attempt, elapsed-time, referral-hop or address-dependency-depth cap. A walk ends because each referral must move strictly closer to the target and an address dependency already on the resolution chain is a loop. Per-attempt timeout is 2 seconds, with at most one retry of the same query/endpoint/transport; TCP fallback is separately counted. A running trace is expired only when its worker stops heartbeating for 60 seconds. |
 | Rate experiment | At most 4096 planned sends and 300 seconds per authorized experiment; the larger allowance is reserved atomically and charged against the same daily budget. |
 | Unsupported-zone grace | 7 days after losing rooted support; no new expansion from that zone, and existing refresh stops when grace expires. |
 
@@ -283,7 +317,7 @@ Controlled fixtures must demonstrate:
 10. A zone whose only derivation is withdrawn by a complete observation becomes `unsupported`. A partial or timed-out observation does not change its support.
 11. Every zone's provenance can be traced to a manual entry, dataset revision, or operator decision.
 12. At the defaults, the 101st new non-manual admission in a UTC day is deferred and the 101st outstanding verification is not queued. The 10,001st network attempt is never sent; retries, TCP fallback, branch queries, and refreshes share that limit.
-13. Controlled-clock tests verify 5 attempts/second globally, 1 per destination IP, no burst after restart, at most 4 traces and 1 in-flight request per IP, and trace stops at 128 attempts or 120 seconds. Unused quota is released once only after a verified manifest; crashes/redelivery cannot reuse grants or reset counters, including across UTC midnight.
+13. Controlled-clock tests verify 5 attempts/second globally, 1 per destination IP, no burst after restart, and at most 4 traces and 1 in-flight request per IP. (Superseded: traces now run without attempt or time caps.) Unused quota is released once only after a verified manifest; crashes/redelivery cannot reuse grants or reset counters, including across UTC midnight.
 14. Controlled-clock tests verify 24-hour manual and 7-day discovered/negative refreshes, the optional hourly profile, bounded jitter, the 5/10/20-minute retries, and the 24-hour retry-cycle cooldown. Missed slots do not cause catch-up bursts, and duplicate derivations do not reset backoff.
 15. A dependency path beyond reference distance 1 waits for review even if its dependency depth is below 3. Paths with pairs `(0, 4)` and `(2, 0)` cannot be combined into an admissible `(0, 0)`; a `follow_references: false` root remains restrictive through dependency zones.
 16. Removing the last manual root makes a discovered A-to-B-to-A cycle unsupported. Expansion stops immediately, refresh stops after 7 days, and timeouts cannot either withdraw supported edges or re-anchor the orphaned cycle.
