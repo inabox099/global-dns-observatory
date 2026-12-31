@@ -1,5 +1,7 @@
+import threading
 import time
 import unittest
+from unittest import mock
 
 import dns.flags
 import dns.message
@@ -10,6 +12,7 @@ import dns.rrset
 from global_dns_observatory.contracts.models import resolved_scope, scope_key
 from global_dns_observatory.probes.dns_trace.adapter import Adapter
 from global_dns_observatory.probes.dns_trace.referral_cache import ReferralCache, configure, shared_cache
+from global_dns_observatory.probes.dns_trace import trace as trace_module
 from global_dns_observatory.probes.dns_trace.trace import Trace
 from tests.fixtures.dns.scripted import ROOT, ScriptAdapter, delegation_world
 from tests.fixtures.dns.server import FixtureDNS
@@ -272,6 +275,22 @@ class CompletionTests(unittest.TestCase):
         self.assertTrue(Trace(ScriptAdapter(delegation_world), [ROOT]).usable("2620:fe::fe"))
 
 
+class FamilyThreadTests(unittest.TestCase):
+    def test_families_run_in_the_calling_thread_when_no_family_thread_is_free(self):
+        with mock.patch.object(trace_module, "FAMILY_THREADS", 0):
+            result = Trace(ScriptAdapter(delegation_world), [ROOT], ["v4"]).run("fixture.")
+        self.assertEqual(result.completeness, "complete", result.reason)
+        self.assertEqual(result.address_outcomes["ns.provider."], "resolved")
+
+    def test_family_slots_are_returned_after_each_lookup(self):
+        Trace(ScriptAdapter(delegation_world), [ROOT], ["v4"]).run("fixture.")
+        acquired = [trace_module._family_slots.acquire(blocking=False) for _ in range(trace_module.FAMILY_THREADS)]
+        for ok in acquired:
+            if ok:
+                trace_module._family_slots.release()
+        self.assertTrue(all(acquired))
+
+
 class ReferralCacheTests(unittest.TestCase):
     def test_second_trace_reuses_root_referrals_but_not_the_targets_delegation(self):
         cache = ReferralCache()
@@ -331,6 +350,23 @@ class ReferralCacheTests(unittest.TestCase):
         self.assertEqual(cache.get(".", "ns.example.com.").cut, "com.")
         self.assertEqual(cache.get("com.", "ns.example.com.").cut, "example.com.")
         self.assertIsNone(cache.get("com.", "com."))
+
+    def test_escaped_labels_resolve_to_their_real_parent(self):
+        cache = ReferralCache()
+        cache.put(".", "com.", ["a.gtld."], ["9.9.9.2"], 300)
+        self.assertEqual(cache.get(".", "a\\.b.example.com.").cut, "com.")
+        self.assertIsNone(cache.get(".", "a\\.com."))
+
+    def test_relearning_a_fresh_referral_skips_the_write_lock(self):
+        cache = ReferralCache()
+        cache.put(".", "com.", ["a.gtld."], ["9.9.9.2"], 300)
+        cache.lock = mock.MagicMock(wraps=threading.Lock())
+        cache.put(".", "com.", ["a.gtld."], ["9.9.9.2"], 300)
+        cache.drop(".", "net.")
+        cache.lock.__enter__.assert_not_called()
+        cache.put(".", "com.", ["b.gtld."], ["9.9.9.3"], 300)
+        cache.lock.__enter__.assert_called_once()
+        self.assertEqual(cache.get(".", "x.com.").endpoints, ("9.9.9.3",))
 
     def test_never_expiring_cache_ignores_ttl(self):
         clock = [0.0]

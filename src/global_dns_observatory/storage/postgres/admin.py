@@ -3,6 +3,7 @@ import hashlib
 import ipaddress
 import json
 import re
+import secrets
 from contextlib import contextmanager
 from typing import get_args
 from uuid import UUID, uuid4
@@ -543,3 +544,106 @@ def delete_resolver(dsn: str, revision: int, resolver_id: str) -> None:
     with _write(dsn, revision, f"delete resolver {resolver_id}") as c:
         if not c.execute("DELETE FROM gdo_admin.public_resolver WHERE id=%s", (resolver_id,)).rowcount:
             raise NotFound("No such resolver")
+
+
+QUERY_RATE_CATEGORIES = ("core", "discovery", "lookup")
+API_KEY_PREFIX = "gdo_"
+
+
+def rate_limits(dsn: str) -> dict:
+    with connect(dsn) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        s = required(c.execute("SELECT * FROM gdo_admin.settings").fetchone())
+        groups = c.execute("SELECT g.id,g.name,g.user_rpm,g.group_rpm,count(l.user_id) AS users FROM gdo_admin.api_group g "
+                           "LEFT JOIN gdo_admin.api_user_limit l ON l.group_id=g.id GROUP BY g.id ORDER BY lower(g.name)").fetchall()
+    return {"revision": s["revision"],
+            "queries": {k: {"total_qps": s[f"{k}_total_qps"], "server_qps": s[f"{k}_server_qps"]} for k in QUERY_RATE_CATEGORIES},
+            "api": {"anonymous_rpm": s["api_anonymous_rpm"], "user_rpm": s["api_user_rpm"]}, "groups": groups}
+
+
+def set_query_rates(dsn: str, revision: int, rates: dict[str, dict[str, float]]) -> None:
+    columns = [f"{k}_{kind}" for k in QUERY_RATE_CATEGORIES for kind in ("total_qps", "server_qps")]
+    values = [float(rates[k][kind]) for k in QUERY_RATE_CATEGORIES for kind in ("total_qps", "server_qps")]
+    summary = ", ".join(f"{k} {rates[k]['total_qps']:g}/{rates[k]['server_qps']:g}" for k in QUERY_RATE_CATEGORIES)
+    with _write(dsn, revision, f"query rates {summary}") as c:
+        c.execute("UPDATE gdo_admin.settings SET " + ",".join(f"{col}=%s" for col in columns), values)
+
+
+def set_api_limits(dsn: str, revision: int, anonymous_rpm: int, user_rpm: int) -> None:
+    with _write(dsn, revision, f"api limits anonymous {anonymous_rpm}/min, user {user_rpm}/min") as c:
+        c.execute("UPDATE gdo_admin.settings SET api_anonymous_rpm=%s,api_user_rpm=%s", (anonymous_rpm, user_rpm))
+
+
+def save_api_group(dsn: str, revision: int, group_id: UUID | None, name: str, user_rpm: int | None,
+                   group_rpm: int) -> None:
+    name = name.strip()
+    if not name:
+        raise ValueError("Group name must not be empty")
+    with _write(dsn, revision, f"{'edit' if group_id else 'add'} api group {name}") as c:
+        clash = c.execute("SELECT id FROM gdo_admin.api_group WHERE lower(name)=lower(%s)", (name,)).fetchone()
+        if clash and clash["id"] != group_id:
+            raise Conflict("A group already has that name")
+        if group_id is None:
+            c.execute("INSERT INTO gdo_admin.api_group(name,user_rpm,group_rpm) VALUES(%s,%s,%s)", (name, user_rpm, group_rpm))
+        elif not c.execute("UPDATE gdo_admin.api_group SET name=%s,user_rpm=%s,group_rpm=%s WHERE id=%s",
+                           (name, user_rpm, group_rpm, group_id)).rowcount:
+            raise NotFound("No such group")
+
+
+def delete_api_group(dsn: str, revision: int, group_id: UUID) -> None:
+    with _write(dsn, revision, f"delete api group {group_id}") as c:
+        if not c.execute("DELETE FROM gdo_admin.api_group WHERE id=%s", (group_id,)).rowcount:
+            raise NotFound("No such group")
+
+
+def api_users(dsn: str, search: str = "", offset: int = 0, limit: int = 50) -> dict:
+    with connect(dsn) as c:
+        c.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        s = required(c.execute("SELECT revision,api_user_rpm FROM gdo_admin.settings").fetchone())
+        where = "WHERE strpos(a.email,lower(%s))>0"
+        users = c.execute(
+            "SELECT a.id,a.email,a.created_at,a.last_login_at,l.group_id,l.user_rpm,"
+            "COALESCE(l.user_rpm,g.user_rpm,%s) AS effective_rpm FROM gdo_admin.explorer_account a "
+            "LEFT JOIN gdo_admin.api_user_limit l ON l.user_id=a.id LEFT JOIN gdo_admin.api_group g ON g.id=l.group_id "
+            + where + " ORDER BY a.email LIMIT %s OFFSET %s", (s["api_user_rpm"], search, limit, offset)).fetchall()
+        total = required(c.execute("SELECT count(*) AS n FROM gdo_admin.explorer_account a " + where, (search,)).fetchone())["n"]
+        keys = c.execute("SELECT id,user_id,label,prefix,created_at,revoked_at FROM gdo_admin.api_key "
+                         "WHERE user_id=ANY(%s) ORDER BY created_at", ([u["id"] for u in users],)).fetchall()
+    for user in users:
+        user["keys"] = [k for k in keys if k["user_id"] == user["id"]]
+    return {"revision": s["revision"], "users": users, "total": total}
+
+
+def set_user_limit(dsn: str, revision: int, user_id: UUID, group_id: UUID | None, user_rpm: int | None) -> None:
+    with _write(dsn, revision, f"api limit for user {user_id}") as c:
+        if not c.execute("SELECT 1 FROM gdo_admin.explorer_account WHERE id=%s", (user_id,)).fetchone():
+            raise NotFound("No such Explorer account")
+        if group_id and not c.execute("SELECT 1 FROM gdo_admin.api_group WHERE id=%s", (group_id,)).fetchone():
+            raise NotFound("No such group")
+        if group_id is None and user_rpm is None:
+            c.execute("DELETE FROM gdo_admin.api_user_limit WHERE user_id=%s", (user_id,))
+        else:
+            c.execute("INSERT INTO gdo_admin.api_user_limit VALUES(%s,%s,%s) ON CONFLICT(user_id) "
+                      "DO UPDATE SET group_id=excluded.group_id,user_rpm=excluded.user_rpm", (user_id, group_id, user_rpm))
+
+
+def create_api_key(dsn: str, revision: int, user_id: UUID, label: str) -> dict:
+    """Returns the key once; only its SHA-256 is stored."""
+    label = label.strip()
+    if not label:
+        raise ValueError("Key label must not be empty")
+    key = API_KEY_PREFIX + secrets.token_urlsafe(32)
+    with _write(dsn, revision, f"create api key for user {user_id}") as c:
+        if not c.execute("SELECT 1 FROM gdo_admin.explorer_account WHERE id=%s", (user_id,)).fetchone():
+            raise NotFound("No such Explorer account")
+        row = required(c.execute(
+            "INSERT INTO gdo_admin.api_key(user_id,label,prefix,key_hash) VALUES(%s,%s,%s,%s) RETURNING id",
+            (user_id, label, key[:12], hashlib.sha256(key.encode()).digest())).fetchone())
+    return {"id": row["id"], "key": key}
+
+
+def revoke_api_key(dsn: str, revision: int, key_id: UUID) -> None:
+    with _write(dsn, revision, f"revoke api key {key_id}") as c:
+        if not c.execute("UPDATE gdo_admin.api_key SET revoked_at=now() WHERE id=%s AND revoked_at IS NULL",
+                         (key_id,)).rowcount:
+            raise NotFound("No such active key")

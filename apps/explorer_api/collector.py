@@ -29,6 +29,8 @@ _APEX_BRANCH = "child-soa"
 
 
 class PublicAdapter(Adapter):
+    category = "discovery"
+
     def __init__(self) -> None:
         super().__init__()
         self.samples: list[dict] = []

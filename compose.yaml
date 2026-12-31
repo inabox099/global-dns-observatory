@@ -17,6 +17,10 @@ x-app: &app
     ROOT_HINTS: /app/config/root-hints.txt
     # Probe executions granted by the scheduler and run in parallel by the worker.
     GDO_WORKER_CONCURRENCY: ${GDO_WORKER_CONCURRENCY:-16}
+    # Messages per broker queue (0 = unlimited). Publishers wait while a queue is full.
+    GDO_QUEUE_MAX_LENGTH: ${GDO_QUEUE_MAX_LENGTH:-100000}
+    # Result events each ingestion instance stores in parallel.
+    GDO_INGESTION_CONCURRENCY: ${GDO_INGESTION_CONCURRENCY:-8}
 
 x-web: &web
   init: true
@@ -248,6 +252,7 @@ services:
       POSTGRES_PASSWORD: ${GDO_EXPLORER_WORKER_PASSWORD:-explorer_worker_dev}
       ROOT_HINTS: /app/config/root-hints.txt
       EXPLORER_LOOKUP_SLOTS: ${EXPLORER_LOOKUP_SLOTS:-8}
+      EXPLORER_LOOKUP_WALKS: ${EXPLORER_LOOKUP_WALKS:-16}
 
 volumes:
   postgres_cluster:

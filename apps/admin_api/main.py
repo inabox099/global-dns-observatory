@@ -97,6 +97,43 @@ class ReferralCache(Revision):
     seconds: StrictInt = Field(ge=-1, le=31_536_000)
 
 
+QPS = Annotated[float, Field(ge=0, le=1_000_000, allow_inf_nan=False)]
+RPM = Annotated[StrictInt, Field(ge=0, le=1_000_000)]
+
+
+class QueryRate(Body):
+    # Queries per second; 0 is unlimited.
+    total_qps: QPS
+    server_qps: QPS
+
+
+class QueryRates(Revision):
+    core: QueryRate
+    discovery: QueryRate
+    lookup: QueryRate
+
+
+class ApiLimits(Revision):
+    # Requests per minute; 0 is unlimited.
+    anonymous_rpm: RPM
+    user_rpm: RPM
+
+
+class ApiGroup(Revision):
+    name: str = Field(min_length=1, max_length=100)
+    user_rpm: RPM | None = None
+    group_rpm: RPM = 0
+
+
+class UserLimit(Revision):
+    group_id: UUID | None = None
+    user_rpm: RPM | None = None
+
+
+class NewKey(Revision):
+    label: str = Field(min_length=1, max_length=100)
+
+
 class Entry(Body):
     head: UUID | None
     entry: InventoryEntry
@@ -292,6 +329,55 @@ def create_app() -> FastAPI:
     @app.put(API + "/referral-cache")
     def referral_cache(req: Request, data: ReferralCache):
         admin.set_referral_cache(req.app.state.dsn, data.revision, data.seconds)
+        return {}
+
+    @app.get(API + "/rate-limits")
+    def rate_limits(req: Request):
+        return admin.rate_limits(req.app.state.dsn)
+
+    @app.put(API + "/rate-limits/queries")
+    def query_rates(req: Request, data: QueryRates):
+        admin.set_query_rates(req.app.state.dsn, data.revision,
+                              {k: getattr(data, k).model_dump() for k in admin.QUERY_RATE_CATEGORIES})
+        return {}
+
+    @app.put(API + "/rate-limits/api")
+    def api_limits(req: Request, data: ApiLimits):
+        admin.set_api_limits(req.app.state.dsn, data.revision, data.anonymous_rpm, data.user_rpm)
+        return {}
+
+    @app.post(API + "/api-groups")
+    def api_group_add(req: Request, data: ApiGroup):
+        admin.save_api_group(req.app.state.dsn, data.revision, None, data.name, data.user_rpm, data.group_rpm)
+        return {}
+
+    @app.put(API + "/api-groups/{group_id}")
+    def api_group_edit(req: Request, group_id: UUID, data: ApiGroup):
+        admin.save_api_group(req.app.state.dsn, data.revision, group_id, data.name, data.user_rpm, data.group_rpm)
+        return {}
+
+    @app.delete(API + "/api-groups/{group_id}")
+    def api_group_delete(req: Request, group_id: UUID, revision: Annotated[int, Query(ge=0)]):
+        admin.delete_api_group(req.app.state.dsn, revision, group_id)
+        return {}
+
+    @app.get(API + "/api-users")
+    def api_user_list(req: Request, search: Annotated[str, Query(max_length=254)] = "",
+                      offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 50):
+        return admin.api_users(req.app.state.dsn, search, offset, limit)
+
+    @app.put(API + "/api-users/{user_id}")
+    def api_user_limit(req: Request, user_id: UUID, data: UserLimit):
+        admin.set_user_limit(req.app.state.dsn, data.revision, user_id, data.group_id, data.user_rpm)
+        return {}
+
+    @app.post(API + "/api-users/{user_id}/keys")
+    def api_key_create(req: Request, user_id: UUID, data: NewKey):
+        return admin.create_api_key(req.app.state.dsn, data.revision, user_id, data.label)
+
+    @app.delete(API + "/api-keys/{key_id}")
+    def api_key_revoke(req: Request, key_id: UUID, revision: Annotated[int, Query(ge=0)]):
+        admin.revoke_api_key(req.app.state.dsn, revision, key_id)
         return {}
 
     @app.get(API + "/resolvers")

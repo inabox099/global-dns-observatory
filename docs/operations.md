@@ -224,6 +224,29 @@ observation files on the producer side.
 - Neither probe updates delegation inventory or runs response-rate experiments.
 - Read results with `probe status <run-id>` as for the other policy probes.
 
+## Query pacing
+
+Outgoing DNS queries can be paced per category (core, discovery, lookup). Set
+the limits under [Rate limits](admin.md#rate-limits) in the admin console;
+`0` means unlimited. Each category has two limits: a total rate in queries per
+second, and a rate per nameserver IP.
+
+**How the limits are applied**
+
+- **Core:** the scheduler divides the core limits by the number of live
+  workers and stamps the result on each task. Tasks that are already queued keep
+  their old rates.
+- **Discovery and lookup:** each runs in a single Explorer worker, which reloads
+  the limits every minute.
+- **Batches:** queries are spaced evenly as they are sent. Concurrent batches
+  respect the limits on average, not burst by burst.
+
+**Effect on measurements**
+
+Pacing applies to every DNS send, including the probes in the
+response-rate-limit staircase below. A low limit therefore caps the rates that
+staircase can measure.
+
 ## Response-rate-limit measurement and analysis
 
 ```sh
@@ -355,6 +378,18 @@ two seconds and is retried at most once per endpoint. A running trace expires on
 when its worker stops heartbeating for 60 seconds. Every unicast destination,
 private and reserved ranges included, may be queried; only multicast, unspecified
 and zone-scoped addresses are refused.
+
+Each ingestion consumer stores up to `GDO_INGESTION_CONCURRENCY` (default 8)
+result events in parallel, each on its own reused database connection. Events
+of one execution are serialised by a row lock; a transaction that Postgres
+aborts as a deadlock is retried.
+
+Every `gdo.*` queue holds at most `GDO_QUEUE_MAX_LENGTH` messages (default
+100000; `0` is unlimited). When a queue is full, RabbitMQ rejects new messages
+and publishers wait and retry with backoff, so workers slow down instead of
+failing. RabbitMQ cannot change a queue's limit in place: on startup an empty
+queue with a different limit is recreated, while a non-empty one makes the
+service exit with a message to drain or delete the queue first.
 
 Each dispatch records an attempt allowance (none for a trace unless the sweep
 was started with `--trace-allowance`, 12 for RDAP and 4096 for a rate

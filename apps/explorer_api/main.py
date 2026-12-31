@@ -8,11 +8,12 @@ from uuid import UUID
 
 import psycopg
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from . import accounts, analytics, lookups, managed, store
+from . import accounts, analytics, lookups, managed, ratelimit, store
 from .admission import client_key
 from .discovery_policy import public_name
 from .health import zone_health
@@ -301,6 +302,15 @@ def graph(run_id: UUID):
                       "parent_zone": r.get("parent_zone"), "evidence": ev})
     return {"snapshot": store.snapshot(dict(row, reason=result["reason"]), row["kind"], row["name"]),
             "nodes": list(nodes.values()), "edges": edges, "dnssec": row["payload"]["dnssec"]}
+
+
+@app.middleware("http")
+async def rate_limit(request: Request, call_next):
+    if request.url.path.startswith("/api/"):
+        denied = await run_in_threadpool(ratelimit.check, request)
+        if denied is not None:
+            return denied
+    return await call_next(request)
 
 
 app.include_router(accounts.router)

@@ -5,6 +5,7 @@ import {GroupEditor,InitialDiscovery,InventoryEditor,ReferralCacheEditor,ZoneEdi
 import {CsvImport,pageSize,ZoneTable} from './ZoneInventory'
 import {PolicyManager} from './Policy'
 import {ResolverManager} from './Resolvers'
+import {RateLimitManager} from './RateLimits'
 import './style.css'
 
 function Console() {
@@ -91,7 +92,8 @@ function Console() {
       <InitialDiscovery detail={detail} run={runInitial}
         authorize={(zone,probe_type)=>requestAuthorization(r=>({zone,probe_type,nonce:(r?.nonce??0)+1}))}/></>}</fieldset>}
     <PolicyManager csrf={csrf} request={authorizeRequest} onSaved={()=>refresh(n=>n+1)} onError={report}/>
-    <ResolverManager csrf={csrf} onError={report}/></>}
+    <ResolverManager csrf={csrf} onError={report}/>
+    <RateLimitManager csrf={csrf} onError={report}/></>}
   </main>
 }
 createRoot(document.getElementById('root')!).render(<React.StrictMode><Console/></React.StrictMode>)

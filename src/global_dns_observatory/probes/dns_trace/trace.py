@@ -1,7 +1,8 @@
 import ipaddress
+import os
 import threading
 from collections.abc import Callable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import count
 from pathlib import Path
 
@@ -22,6 +23,24 @@ COMPLETION_DEPTH = 1
 EXHAUSTED = {"deadline", "query_budget", "record_budget"}
 # Probes are I/O bound; the shared presolv engine does the socket work, threads only wait on it.
 WORKERS = 32
+# Process-wide threads that run a nameserver's AAAA lookup beside its A lookup. When all are busy the
+# two families run one after the other in the caller's thread, so nested walks never multiply threads.
+FAMILY_THREADS = int(os.environ.get("GDO_TRACE_FAMILY_THREADS", "32"))
+_family_pool = ThreadPoolExecutor(max(FAMILY_THREADS, 1), thread_name_prefix="trace-aaaa")
+_family_slots = threading.BoundedSemaphore(max(FAMILY_THREADS, 1))
+
+
+def _beside(fn: Callable, *args) -> Future | None:
+    """Start `fn(*args)` on an idle family thread, or return None if every one is busy."""
+    if FAMILY_THREADS < 1 or not _family_slots.acquire(blocking=False):
+        return None
+
+    def run():
+        try:
+            return fn(*args)
+        finally:
+            _family_slots.release()
+    return _family_pool.submit(run)
 
 
 def root_addresses(path: Path) -> list[str]:
@@ -174,15 +193,14 @@ class Trace:
                 return found, "nodata"
             return found, f"failed:rcode={rcode}"
 
-        # Both families are independent live lookups from the root, so they run at once.
-        with ThreadPoolExecutor(1, thread_name_prefix="trace-aaaa") as pool:
-            pending = pool.submit(family, "AAAA")
-            try:
-                first: tuple[list[str], str] | BudgetExceeded = family("A")
-            except BudgetExceeded as exc:
-                first = exc
+        # Both families are independent live lookups from the root, so they run at once when a thread is free.
+        pending = _beside(family, "AAAA")
         try:
-            second: tuple[list[str], str] | BudgetExceeded = pending.result()
+            first: tuple[list[str], str] | BudgetExceeded = family("A")
+        except BudgetExceeded as exc:
+            first = exc
+        try:
+            second: tuple[list[str], str] | BudgetExceeded = pending.result() if pending else family("AAAA")
         except BudgetExceeded as exc:
             second = exc
         values = []

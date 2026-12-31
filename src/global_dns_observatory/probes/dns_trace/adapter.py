@@ -15,6 +15,7 @@ import dns.message
 import presolv
 
 from global_dns_observatory.contracts.models import Attempt, IPVersion, Transport, now
+from global_dns_observatory.probes.pacing import pacer
 
 
 class BudgetExceeded(Exception):
@@ -57,7 +58,10 @@ class Probe:
 
 
 class Adapter:
-    """Sends probes without pacing; one multithreaded presolv engine carries every concurrent query."""
+    """Sends probes paced by the operator's query rate for `category`; one multithreaded presolv engine
+    carries every concurrent query."""
+
+    category = "core"
 
     def __init__(
         self, deadline: float = math.inf, limit: int | None = None,
@@ -156,6 +160,7 @@ class Adapter:
         for probe in probes:
             try:
                 port = self.destination_port(probe.endpoint)
+                pacer(self.category).wait(probe.endpoint)
                 remaining = self.reserve_send(probe.endpoint)
             except BudgetExceeded as exc:
                 stop = exc

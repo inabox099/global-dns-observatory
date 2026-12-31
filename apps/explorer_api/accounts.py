@@ -70,7 +70,23 @@ def peer(request: Request) -> str:
     return request.client.host if request.client else "unknown"
 
 
+def api_key(request: Request) -> str | None:
+    """An admin-issued API key from `Authorization: Bearer <key>` or `X-API-Key`."""
+    auth = request.headers.get("authorization", "")
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    return request.headers.get("x-api-key")
+
+
 def current_user(request: Request) -> dict | None:
+    key = api_key(request)
+    if key is not None:
+        if not key or len(key) > 128:
+            return None
+        with store.connection() as conn:
+            return conn.execute(
+                "SELECT u.id,u.email FROM gdo_explorer.api_key_owner k JOIN gdo_explorer.app_user u ON u.id=k.user_id "
+                "WHERE k.key_hash=%s", (digest(key),)).fetchone()
     token = request.cookies.get(COOKIE)
     if not token or len(token) > 128:
         return None

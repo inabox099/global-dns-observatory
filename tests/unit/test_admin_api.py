@@ -101,6 +101,36 @@ class AdminApiTests(AdminApiCase):
                 self.assertEqual(response.status_code, 422, invalid)
             self.assertEqual(update.call_count, 3)
 
+    def test_rate_limits_validate_and_pass_through(self):
+        self.assertEqual(self.login().status_code, 200)
+        headers = {"Origin": "http://localhost", "X-CSRF-Token": self.client.get(API + "/session").json()["csrf_token"]}
+        rates = {"core": {"total_qps": 100, "server_qps": 5}, "discovery": {"total_qps": 0, "server_qps": 0},
+                 "lookup": {"total_qps": 2.5, "server_qps": 0.5}}
+        with mock.patch("apps.admin_api.main.admin.set_query_rates") as update:
+            response = self.client.put(API + "/rate-limits/queries", json={"revision": 3, **rates}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            update.assert_called_once_with(mock.ANY, 3, rates)
+            for bad in ({**rates, "core": {"total_qps": -1, "server_qps": 0}}, {"core": rates["core"]}):
+                response = self.client.put(API + "/rate-limits/queries", json={"revision": 3, **bad}, headers=headers)
+                self.assertEqual(response.status_code, 422)
+            self.assertEqual(update.call_count, 1)
+        with mock.patch("apps.admin_api.main.admin.set_api_limits") as update:
+            body = {"revision": 3, "anonymous_rpm": 60, "user_rpm": 0}
+            self.assertEqual(self.client.put(API + "/rate-limits/api", json=body, headers=headers).status_code, 200)
+            update.assert_called_once_with(mock.ANY, 3, 60, 0)
+            body["anonymous_rpm"] = 1.5
+            self.assertEqual(self.client.put(API + "/rate-limits/api", json=body, headers=headers).status_code, 422)
+        user, group = uuid4(), uuid4()
+        with mock.patch("apps.admin_api.main.admin.set_user_limit") as update:
+            response = self.client.put(API + f"/api-users/{user}", json={"revision": 3, "group_id": str(group), "user_rpm": None},
+                                       headers=headers)
+            self.assertEqual(response.status_code, 200)
+            update.assert_called_once_with(mock.ANY, 3, user, group, None)
+        with mock.patch("apps.admin_api.main.admin.create_api_key", return_value={"id": "k", "key": "gdo_x"}) as create:
+            response = self.client.post(API + f"/api-users/{user}/keys", json={"revision": 3, "label": "ci"}, headers=headers)
+            self.assertEqual(response.json(), {"id": "k", "key": "gdo_x"})
+            create.assert_called_once_with(mock.ANY, 3, user, "ci")
+
     def test_csv_import_auth_validation_and_source_head(self):
         path = API + "/inventory/admin/import"
         headers = {"Origin": "http://localhost", "Content-Type": "text/csv"}

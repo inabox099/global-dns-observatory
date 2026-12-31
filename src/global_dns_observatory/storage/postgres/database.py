@@ -345,8 +345,11 @@ def schedule(dsn: str, concurrency: int = 1) -> None:
             (capacity - live,),
         ).fetchall()
         current = now()
-        cache_seconds = required(conn.execute(
-            "SELECT referral_cache_seconds FROM gdo_admin.settings").fetchone())["referral_cache_seconds"]
+        settings = required(conn.execute(
+            "SELECT referral_cache_seconds,core_total_qps,core_server_qps FROM gdo_admin.settings").fetchone())
+        cache_seconds = settings["referral_cache_seconds"]
+        # Core query rates are shared by all live workers; each grant carries its worker's share.
+        rate_total, rate_server = (settings[k] / len(workers) for k in ("core_total_qps", "core_server_qps"))
         for task in tasks:
             # Addressed to the least-loaded worker for accounting; any live worker consuming the queue may run it.
             worker = min(load, key=lambda startup: load[startup])
@@ -358,6 +361,7 @@ def schedule(dsn: str, concurrency: int = 1) -> None:
                 probe_type=task["probe_type"], policy_scope=task_scope(task),
                 max_attempts=reservation(task["probe_type"], task["trace_allowance"]),
                 referral_cache_seconds=cache_seconds if task["probe_type"] == "dns_trace" else None,
+                query_rate_total=rate_total, query_rate_server=rate_server,
             )
             conn.execute(
                 "INSERT INTO observatory.probe_execution(execution_id,task_id,worker_startup,expires_at,allowance) "
@@ -372,120 +376,134 @@ def schedule(dsn: str, concurrency: int = 1) -> None:
 
 def ingest(dsn: str, event: Event) -> None:
     with connect(dsn) as conn:
-        execution = conn.execute(
-            "SELECT * FROM observatory.probe_execution WHERE execution_id=%s FOR UPDATE", (event.execution_id,),
-        ).fetchone()
-        if not execution or execution["task_id"] != event.task_id:
-            raise ValueError("Unknown or mismatched task/execution")
-        task = required(conn.execute("SELECT * FROM observatory.probe_task WHERE task_id=%s FOR UPDATE", (event.task_id,)).fetchone())
-        if task["target"] != event.target or task_scope(task) != event.policy_scope:
-            raise ValueError("Event scope does not match dispatched task")
-        if event.result is not None and (
-            (isinstance(event.result, TraceResult) and task["probe_type"] != "dns_trace")
-            or (not isinstance(event.result, TraceResult) and event.result.probe_type != task["probe_type"])
-        ):
-            raise ValueError("Event result type does not match dispatched task")
-        if event.policy_scope and event.attempt and event.attempt.port != 53:
-            raise ValueError("Policy attempt port does not match dispatched scope")
-        if not conn.execute("SELECT 1 FROM observatory.probe_site WHERE site_id=%s", (event.site_id,)).fetchone():
-            raise ValueError("Unknown observation site")
-        old = conn.execute("SELECT digest FROM observatory.received_event WHERE event_id=%s", (event.event_id,)).fetchone()
-        if old:
-            if old["digest"] != event.digest():
-                raise ValueError("Conflicting content for existing event ID")
-            return
-        if execution["state"] == "finished":
-            raise ValueError("New evidence after a completed manifest")
-        conn.execute(
-            "INSERT INTO observatory.received_event(event_id,execution_id,digest,kind,payload) VALUES(%s,%s,%s,%s,%s)",
-            (event.event_id, event.execution_id, event.digest(), event.kind, Jsonb(event.model_dump(mode="json"))),
-        )
-        conn.execute("INSERT INTO observatory.history_outbox(event_id) VALUES(%s)", (event.event_id,))
-        rows = conn.execute("SELECT * FROM observatory.received_event WHERE execution_id=%s", (event.execution_id,)).fetchall()
-        manifests = [Event.model_validate(r["payload"]) for r in rows if r["kind"] == "finished"]
-        if not manifests or execution["state"] == "finished":
-            return
-        if len(manifests) != 1:
-            raise ValueError("Multiple terminal manifests for execution")
-        manifest = manifests[0].manifest
-        assert manifest is not None
-        by_id = {str(r["event_id"]): r for r in rows}
-        if any(key not in by_id for key in manifest.members):
-            return
-        if any(by_id[key]["digest"] != value for key, value in manifest.members.items()):
-            raise ValueError("Manifest digest mismatch")
-        result_row = by_id.get(str(manifest.result_event_id))
-        if not result_row or str(manifest.result_event_id) not in manifest.members:
-            raise ValueError("Manifest result missing from declared membership")
-        result = Event.model_validate(result_row["payload"]).result
-        if result is None or result.target != event.target or sum(r["kind"] == "result" for r in rows) != 1:
-            raise ValueError("Invalid probe result")
-        attempts = [r for r in rows if r["kind"] == "attempt"]
-        if (not isinstance(result, RDAPResult) and result.attempt_count != len(attempts)) or (
-                execution["allowance"] is not None and result.attempt_count > execution["allowance"]):
-            raise ValueError("Manifest attempt count/allowance mismatch")
-        if set(manifest.members) != {str(r["event_id"]) for r in rows if r["kind"] != "finished"}:
-            raise ValueError("Manifest has undeclared evidence")
-        measurements = {}
-        for row in attempts:
-            attempt = Event.model_validate(row["payload"]).attempt
-            assert attempt is not None
-            if attempt.measurement_id in measurements:
-                raise ValueError("Duplicate measurement ID in execution")
-            measurements[attempt.measurement_id] = attempt
-        if not isinstance(result, TraceResult):
-            validate_policy_result(result, measurements)
-            queue_response_observations(conn, measurements)
-            finish_result(conn, task, event, result)
-            return
-        for record in result.records:
-            attempt = measurements.get(record.measurement_id)
-            if (not attempt or attempt.outcome != "response" or attempt.endpoint != record.endpoint
-                    or attempt.finished_at != record.observed_at):
-                raise ValueError("Record does not reference its responding measurement")
-            if record.role in {"child_ns", "soa", "resolved"} and not (attempt.flags or 0) & 1024:
-                raise ValueError("Authoritative evidence requires the AA flag")
-        if result.finished_at < result.started_at:
-            raise ValueError("Result finished before it started")
-        for key in result.scope_complete:
-            scope = json.loads(key)
-            if not isinstance(scope, list) or len(scope) != 4:
-                raise ValueError("Invalid complete evidence scope")
-            role, zone, parent, endpoint = scope
-            if role not in {"parent_ns", "child_ns", "glue", "resolved", "soa"}:
-                raise ValueError("Invalid scope role")
-            if (not isinstance(zone, str) or canonical(zone) != zone or
-                    (parent is not None and (not isinstance(parent, str) or canonical(parent) != parent))):
-                raise ValueError("Noncanonical scope names")
-            if role == "resolved" and parent is None:
-                raise ValueError("Resolved scope requires its answering zone")
-            if not any(a.endpoint == endpoint and a.outcome == "response" for a in measurements.values()):
-                raise ValueError("Complete scope has no responding measurement")
-            supported = any(r.scope() == key for r in result.records)
-            empty_glue = role == "glue" and any(
-                r.role == "parent_ns" and r.zone == zone and r.parent_zone == parent and r.endpoint == endpoint
-                for r in result.records
-            )
-            # A conclusive NODATA/NXDOMAIN address answer is complete evidence that the host has no such address.
-            empty_resolved = role == "resolved" and any(
-                a.endpoint == endpoint and a.outcome == "response" and a.qname == zone and a.qtype in {"A", "AAAA"}
-                and (a.flags or 0) & 1024 and a.rcode in {0, 3}
-                for a in measurements.values()
-            )
-            if not supported and not empty_glue and not empty_resolved:
-                raise ValueError("Complete scope has no supporting record set or referral")
-        ns_hosts = {r.value for r in result.records if r.rrtype == "NS"}
-        resolved_hosts = {r.owner for r in result.records if r.role == "resolved"}
-        for host, outcome in result.address_outcomes.items():
-            if host not in ns_hosts:
-                raise ValueError("Address outcome for a host that is not an observed nameserver")
-            if (outcome == "resolved") != (host in resolved_hosts):
-                raise ValueError("Address outcome contradicts resolved records")
-        store_graph(conn, event, result, measurements)
-        if task["execution_id"] == event.execution_id:
-            reconcile(conn, event, result)
+        ingest_event(conn, event)
+
+
+def ingest_event(conn: psycopg.Connection[Row], event: Event) -> None:
+    """Store one result-bus event in the caller's transaction; completes the execution once its manifest is whole."""
+    execution = conn.execute(
+        "SELECT * FROM observatory.probe_execution WHERE execution_id=%s FOR UPDATE", (event.execution_id,),
+    ).fetchone()
+    if not execution or execution["task_id"] != event.task_id:
+        raise ValueError("Unknown or mismatched task/execution")
+    task = required(conn.execute("SELECT * FROM observatory.probe_task WHERE task_id=%s FOR UPDATE", (event.task_id,)).fetchone())
+    if task["target"] != event.target or task_scope(task) != event.policy_scope:
+        raise ValueError("Event scope does not match dispatched task")
+    if event.result is not None and (
+        (isinstance(event.result, TraceResult) and task["probe_type"] != "dns_trace")
+        or (not isinstance(event.result, TraceResult) and event.result.probe_type != task["probe_type"])
+    ):
+        raise ValueError("Event result type does not match dispatched task")
+    if event.policy_scope and event.attempt and event.attempt.port != 53:
+        raise ValueError("Policy attempt port does not match dispatched scope")
+    if not conn.execute("SELECT 1 FROM observatory.probe_site WHERE site_id=%s", (event.site_id,)).fetchone():
+        raise ValueError("Unknown observation site")
+    old = conn.execute("SELECT digest FROM observatory.received_event WHERE event_id=%s", (event.event_id,)).fetchone()
+    if old:
+        if old["digest"] != event.digest():
+            raise ValueError("Conflicting content for existing event ID")
+        return
+    if execution["state"] == "finished":
+        raise ValueError("New evidence after a completed manifest")
+    conn.execute(
+        "INSERT INTO observatory.received_event(event_id,execution_id,digest,kind,payload) VALUES(%s,%s,%s,%s,%s)",
+        (event.event_id, event.execution_id, event.digest(), event.kind, Jsonb(event.model_dump(mode="json"))),
+    )
+    conn.execute("INSERT INTO observatory.history_outbox(event_id) VALUES(%s)", (event.event_id,))
+    # Payloads are loaded only once the manifest and all its members are stored.
+    index = conn.execute("SELECT event_id,kind,digest FROM observatory.received_event WHERE execution_id=%s",
+                         (event.execution_id,)).fetchall()
+    finished = [r for r in index if r["kind"] == "finished"]
+    if not finished or execution["state"] == "finished":
+        return
+    if len(finished) != 1:
+        raise ValueError("Multiple terminal manifests for execution")
+    if str(finished[0]["event_id"]) == str(event.event_id):
+        manifest = event.manifest
+    else:
+        manifest = Event.model_validate(required(conn.execute(
+            "SELECT payload FROM observatory.received_event WHERE event_id=%s", (finished[0]["event_id"],),
+        ).fetchone())["payload"]).manifest
+    assert manifest is not None
+    digests = {str(r["event_id"]): r["digest"] for r in index}
+    if any(key not in digests for key in manifest.members):
+        return
+    if any(digests[key] != value for key, value in manifest.members.items()):
+        raise ValueError("Manifest digest mismatch")
+    rows = conn.execute("SELECT * FROM observatory.received_event WHERE execution_id=%s", (event.execution_id,)).fetchall()
+    by_id = {str(r["event_id"]): r for r in rows}
+    result_row = by_id.get(str(manifest.result_event_id))
+    if not result_row or str(manifest.result_event_id) not in manifest.members:
+        raise ValueError("Manifest result missing from declared membership")
+    result = Event.model_validate(result_row["payload"]).result
+    if result is None or result.target != event.target or sum(r["kind"] == "result" for r in rows) != 1:
+        raise ValueError("Invalid probe result")
+    attempts = [r for r in rows if r["kind"] == "attempt"]
+    if (not isinstance(result, RDAPResult) and result.attempt_count != len(attempts)) or (
+            execution["allowance"] is not None and result.attempt_count > execution["allowance"]):
+        raise ValueError("Manifest attempt count/allowance mismatch")
+    if set(manifest.members) != {str(r["event_id"]) for r in rows if r["kind"] != "finished"}:
+        raise ValueError("Manifest has undeclared evidence")
+    measurements = {}
+    for row in attempts:
+        attempt = Event.model_validate(row["payload"]).attempt
+        assert attempt is not None
+        if attempt.measurement_id in measurements:
+            raise ValueError("Duplicate measurement ID in execution")
+        measurements[attempt.measurement_id] = attempt
+    if not isinstance(result, TraceResult):
+        validate_policy_result(result, measurements)
         queue_response_observations(conn, measurements)
         finish_result(conn, task, event, result)
+        return
+    for record in result.records:
+        attempt = measurements.get(record.measurement_id)
+        if (not attempt or attempt.outcome != "response" or attempt.endpoint != record.endpoint
+                or attempt.finished_at != record.observed_at):
+            raise ValueError("Record does not reference its responding measurement")
+        if record.role in {"child_ns", "soa", "resolved"} and not (attempt.flags or 0) & 1024:
+            raise ValueError("Authoritative evidence requires the AA flag")
+    if result.finished_at < result.started_at:
+        raise ValueError("Result finished before it started")
+    for key in result.scope_complete:
+        scope = json.loads(key)
+        if not isinstance(scope, list) or len(scope) != 4:
+            raise ValueError("Invalid complete evidence scope")
+        role, zone, parent, endpoint = scope
+        if role not in {"parent_ns", "child_ns", "glue", "resolved", "soa"}:
+            raise ValueError("Invalid scope role")
+        if (not isinstance(zone, str) or canonical(zone) != zone or
+                (parent is not None and (not isinstance(parent, str) or canonical(parent) != parent))):
+            raise ValueError("Noncanonical scope names")
+        if role == "resolved" and parent is None:
+            raise ValueError("Resolved scope requires its answering zone")
+        if not any(a.endpoint == endpoint and a.outcome == "response" for a in measurements.values()):
+            raise ValueError("Complete scope has no responding measurement")
+        supported = any(r.scope() == key for r in result.records)
+        empty_glue = role == "glue" and any(
+            r.role == "parent_ns" and r.zone == zone and r.parent_zone == parent and r.endpoint == endpoint
+            for r in result.records
+        )
+        # A conclusive NODATA/NXDOMAIN address answer is complete evidence that the host has no such address.
+        empty_resolved = role == "resolved" and any(
+            a.endpoint == endpoint and a.outcome == "response" and a.qname == zone and a.qtype in {"A", "AAAA"}
+            and (a.flags or 0) & 1024 and a.rcode in {0, 3}
+            for a in measurements.values()
+        )
+        if not supported and not empty_glue and not empty_resolved:
+            raise ValueError("Complete scope has no supporting record set or referral")
+    ns_hosts = {r.value for r in result.records if r.rrtype == "NS"}
+    resolved_hosts = {r.owner for r in result.records if r.role == "resolved"}
+    for host, outcome in result.address_outcomes.items():
+        if host not in ns_hosts:
+            raise ValueError("Address outcome for a host that is not an observed nameserver")
+        if (outcome == "resolved") != (host in resolved_hosts):
+            raise ValueError("Address outcome contradicts resolved records")
+    store_graph(conn, event, result, measurements)
+    if task["execution_id"] == event.execution_id:
+        reconcile(conn, event, result)
+    queue_response_observations(conn, measurements)
+    finish_result(conn, task, event, result)
 
 
 def queue_response_observations(conn: psycopg.Connection[Row], measurements: dict[UUID, Attempt]) -> None:
@@ -863,6 +881,8 @@ def provision_explorer(dsn: str, api_password: str, worker_password: str) -> Non
         conn.execute("GRANT SELECT ON gdo_explorer.jobs,gdo_explorer.runs,gdo_explorer.members,"
                      "gdo_explorer.legacy_samples,gdo_explorer.rdap_runs TO gdo_explorer_api")
         conn.execute("GRANT SELECT ON gdo_explorer.analytics_evidence,gdo_explorer.analytics_aaaa TO gdo_explorer_api")
+        conn.execute("GRANT SELECT ON gdo_explorer.api_limits,gdo_explorer.api_identity,gdo_explorer.api_key_owner "
+                     "TO gdo_explorer_api")
         conn.execute("GRANT EXECUTE ON FUNCTION gdo_explorer.submit(text,text,text) TO gdo_explorer_api")
         conn.execute("GRANT SELECT,UPDATE,DELETE ON gdo_explorer.job TO gdo_explorer_worker")
         conn.execute("GRANT SELECT,INSERT,DELETE ON gdo_explorer.member TO gdo_explorer_worker")

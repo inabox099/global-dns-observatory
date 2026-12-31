@@ -40,6 +40,7 @@ from global_dns_observatory.contracts.models import IPVersion, now
 from global_dns_observatory.discovery.response_apex import observe
 from global_dns_observatory.probes.dns_trace.adapter import BudgetExceeded, Probe, reachable_versions
 from global_dns_observatory.probes.dns_trace.referral_cache import shared_cache
+from global_dns_observatory.probes.pacing import pacer
 
 from . import discovery_queue
 from .collector import PublicAdapter, PublicTrace
@@ -49,7 +50,8 @@ from .lookup_contract import WALKED, items, server_sources
 log = logging.getLogger(__name__)
 
 CONCURRENCY = int(os.environ.get("EXPLORER_LOOKUP_CONCURRENCY", "64"))
-WALK_CONCURRENCY = 16
+# Names whose servers are located (walked) at once per lookup job.
+WALK_CONCURRENCY = int(os.environ.get("EXPLORER_LOOKUP_WALKS", "16"))
 RECORD_BATCH = 2000
 QUERY_BATCH = 200
 FLUSH_SECONDS = 1.0
@@ -84,6 +86,7 @@ class Transport:
     def udp(self, query: dns.message.Message, address: str, timeout: float) -> tuple[dns.message.Message, int]:
         wire = query.to_wire()
         deadline = time.monotonic() + timeout
+        pacer("lookup").wait(address)
         with self._socket(address, socket.SOCK_DGRAM) as sock:
             # A connected UDP socket only receives datagrams from the destination address and port.
             sock.connect((address, PORT))
@@ -102,6 +105,7 @@ class Transport:
                     return response, len(data)
 
     def _stream(self, query: dns.message.Message, address: str, timeout: float) -> Generator[tuple[bytes, int]]:
+        pacer("lookup").wait(address)
         with self._socket(address, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout)
             try:
@@ -271,6 +275,8 @@ class Walker(Protocol):
 
 class LookupAdapter(PublicAdapter):
     """Discovery's adapter and budget, but service labels (_dmarc, _tcp) may be walked."""
+
+    category = "lookup"
 
     def screen(self, probe: Probe) -> Probe:
         try:

@@ -37,26 +37,20 @@ class ReferralCache:
         self.root_until = 0.0
 
     def get(self, parent: str, name: str) -> Referral | None:
-        """The deepest unexpired referral from `parent` at or above `name`."""
-        target = dns.name.from_text(name)
+        """The deepest unexpired referral from `parent` at or above `name`.
+
+        Reads take no lock: single dict lookups are atomic, writers hold the lock, and expired entries are
+        skipped here and removed by `put`/`_prune`.
+        """
+        cuts = self.entries.get(parent)
+        if not cuts:
+            return None
         now = self.clock()
-        with self.lock:
-            cuts = self.entries.get(parent)
-            if not cuts:
-                return None
-            # Ancestors of `name` strictly below `parent`, deepest first.
-            labels = target.labels
-            for i in range(len(labels) - 1):
-                cut = dns.name.Name(labels[i:]).to_text()
-                if cut == parent:
-                    break
-                entry = cuts.get(cut)
-                if entry is None:
-                    continue
-                if entry.expires <= now:
-                    del cuts[cut]
-                    self.size -= 1
-                    continue
+        for cut in _ancestors(name):
+            if cut == parent:
+                break
+            entry = cuts.get(cut)
+            if entry is not None and entry.expires > now:
                 return entry
         return None
 
@@ -69,6 +63,11 @@ class ReferralCache:
         if seconds <= 0 or not endpoints:
             return
         entry = Referral(cut, tuple(hosts), tuple(dict.fromkeys(endpoints)), self.clock() + seconds)
+        current = self.entries.get(parent, {}).get(cut)
+        # Concurrent walks re-learn the same referral; keep the stored one while it is still fresh.
+        if (current is not None and current.hosts == entry.hosts and current.endpoints == entry.endpoints
+                and current.expires - self.clock() >= seconds / 2):
+            return
         with self.lock:
             if self.size >= MAX_ENTRIES:
                 self._prune()
@@ -78,6 +77,8 @@ class ReferralCache:
             cuts[cut] = entry
 
     def drop(self, parent: str, cut: str) -> None:
+        if cut not in self.entries.get(parent, {}):
+            return
         with self.lock:
             if self.entries.get(parent, {}).pop(cut, None) is not None:
                 self.size -= 1
@@ -103,6 +104,15 @@ class ReferralCache:
         if self.size >= MAX_ENTRIES:
             self.entries.clear()
             self.size = 0
+
+
+def _ancestors(name: str) -> list[str]:
+    """`name` and its ancestors, deepest first, as canonical text (the root excluded)."""
+    if "\\" in name:
+        labels = dns.name.from_text(name).labels
+        return [dns.name.Name(labels[i:]).to_text() for i in range(len(labels) - 1)]
+    labels = name.rstrip(".").split(".")
+    return [".".join(labels[i:]) + "." for i in range(len(labels))] if labels != [""] else []
 
 
 _shared: ReferralCache | None = None

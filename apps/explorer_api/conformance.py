@@ -26,6 +26,7 @@ import dns.rdataclass
 import dns.rdatatype as rt
 
 from global_dns_observatory.contracts.models import TraceResult
+from global_dns_observatory.probes.pacing import pacer
 
 from .discovery_policy import public_unicast
 
@@ -90,6 +91,7 @@ def network_error(exc: BaseException) -> dict:
 def send(endpoint: str, query: dns.message.Message, tcp: bool = False, retries: int = 1) -> dict:
     """One query, one retry on UDP timeout. A response from another source is an error, not ignored."""
     for attempt in range(retries + 1):
+        pacer("discovery").wait(endpoint)
         started = time.monotonic()
         try:
             if tcp:
@@ -127,6 +129,7 @@ def make(name, rdtype, *, edns: int | None = 0, payload: int = 1232, ednsflags: 
 def axfr(endpoint: str, zone: dns.name.Name) -> dict:
     """Request AXFR and read only its first message: is a transfer offered to anyone?"""
     query = make(zone, rt.AXFR, edns=None)
+    pacer("discovery").wait(endpoint)
     started = time.monotonic()
     try:
         resp = dns.query.tcp(query, endpoint, timeout=_TIMEOUT)

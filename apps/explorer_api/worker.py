@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from psycopg.types.json import Jsonb
 
 from global_dns_observatory.probes.dns_trace.referral_cache import configure
+from global_dns_observatory.probes.pacing import pacer
 
 from . import discovery_queue, store
 from .collector import collect, collect_registration
@@ -17,7 +18,7 @@ log = logging.getLogger(__name__)
 # One queue owner per lane, so lookups run in their own process and never wait behind discovery.
 LOCKS = {"discovery": 830015, "lookup": 830016}
 LANES = tuple(LOCKS)
-SLOTS = int(os.environ.get("EXPLORER_WORKER_SLOTS", "64"))
+SLOTS = int(os.environ.get("EXPLORER_WORKER_SLOTS", "16"))
 LOOKUP_SLOTS = int(os.environ.get("EXPLORER_LOOKUP_SLOTS", "4"))
 POLL = 5.0
 HOUSEKEEPING = 3600.0
@@ -190,10 +191,12 @@ def schedule() -> int:
 
 
 def trace_settings() -> None:
-    """Apply the operator's referral cache lifetime to this process's traces and lookups."""
+    """Apply the operator's referral cache lifetime and query rates to this process's traces and lookups."""
     with store.connection() as conn:
-        row = conn.execute("SELECT referral_cache_seconds FROM gdo_explorer.trace_settings").fetchone()
-    configure(row["referral_cache_seconds"] if row else 0)
+        row = conn.execute("SELECT * FROM gdo_explorer.trace_settings").fetchone() or {}
+    configure(row.get("referral_cache_seconds", 0))
+    for lane in LANES:
+        pacer(lane).configure(row.get(f"{lane}_total_qps", 0), row.get(f"{lane}_server_qps", 0))
 
 
 def maintain(stop: threading.Event, lanes: tuple[str, ...] = LANES) -> None:

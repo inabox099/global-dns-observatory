@@ -242,6 +242,41 @@ the Explorer, and like other console edits they need the current
 configuration revision: if someone else saved first, reload and retry.
 Changing a resolver never sends a query.
 
+## Rate limits
+
+**Rate limits** (migration `0031_rate_limits.sql`) caps DNS query rates and
+Explorer API requests. Every limit defaults to `0`, which means unlimited.
+
+**DNS queries** are set per category:
+
+- **core**: scheduled observatory workers.
+- **discovery**: Explorer runs, bulk and response discovery, and conformance
+  checks.
+- **lookup**: the Explorer DNS lookup page.
+
+Each category has a total limit in queries per second and a per-nameserver-IP
+limit. The scheduler divides the core limits evenly across the live workers
+when it hands out tasks. Tasks that are already queued keep the rates they were
+given. The Explorer workers pick up new values within a minute. See
+[query pacing](operations.md#query-pacing) for details.
+
+**API requests** are counted per minute on `/api/` paths of the Explorer:
+
+- **Anonymous** limit: per client IP for callers who are not signed in.
+- **User** limit: the default for each signed-in account, whether it uses a
+  session cookie or an API key.
+- **Groups** set a per-user limit for their members, which replaces the
+  default if one is set. They also set a group limit that all members share.
+- **Users** can be put in one group and given their own override. The
+  override takes precedence over the group and default limits.
+
+A request over a limit gets `429` with `Retry-After`.
+
+**API keys** belong to an Explorer account. Create them on that account's
+user row. The full key (`gdo_…`) is shown **once**; only its prefix and a
+SHA-256 hash are stored. Revoking a key, or changing a limit, takes effect
+within 30 seconds.
+
 ## Operate and disable
 
 There is a single local operator login and no default password. Rotate the login

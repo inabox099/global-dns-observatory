@@ -669,6 +669,27 @@ docker compose -p gdo-mvp exec -it explorer \
   python -m apps.explorer_api.accounts reset-password user@example.org
 ```
 
+### API keys and rate limits
+
+Scripts can authenticate with an API key issued in the
+[admin console](admin.md#rate-limits) instead of a session cookie. Send it as
+`Authorization: Bearer gdo_…` or `X-API-Key: gdo_…`. Requests then act as the
+key's account. POST requests still need the `X-GDO-CSRF: 1` header.
+
+- An unknown or revoked key gets `401`.
+- If the database can't be reached to check a key, the request gets `503`.
+
+The admin console can limit API requests per minute:
+
+- per client IP for anonymous callers;
+- per account and per group for signed-in callers.
+
+Over a limit, `/api/` returns `429` with a `Retry-After` header. Changes made in
+the console take effect within 30 seconds.
+
+Behind a proxy or rootless port forwarding, every client may share one peer
+address. In that case they also share the anonymous limit.
+
 Upgrading applies migrations `0019_explorer_accounts.sql` and `0020_explorer_bulk_discovery.sql`; rerun explorer provisioning afterwards so the API role may call `enqueue_managed`.
 `0023_response_discovery.sql` adds `enqueue_discovery`; rerun explorer provisioning (the `migrate` service does this) so the worker role may call it. Until then the worker logs a warning per job and keeps storing runs.
 `0021_explorer_lookup.sql` adds DNS lookups and the public resolver list; the
@@ -714,7 +735,7 @@ exactly one process serves it and lookups never compete with discovery for
 threads or CPU. Without `--lane` one process serves both lanes. Up to
 `EXPLORER_LOOKUP_SLOTS` (default 4, 8 in compose) lookups run at once,
 each with up to `EXPLORER_LOOKUP_CONCURRENCY` (default 64) queries in flight
-and at most 16 parallel root walks. Lookups are not limited per client and do
+and at most `EXPLORER_LOOKUP_WALKS` (default 16) parallel root walks. Lookups are not limited per client and do
 not count towards the discovery admission limit or queue cap; a bulk request
 may hold any number of names. Only the worker sends packets, always to port
 53: resolver addresses come from the admin-managed list (unicast
@@ -726,9 +747,12 @@ is screened again right before each send; a multicast or unspecified address is
 recorded as `non_unicast_destination` and not queried. Private, loopback and
 reserved addresses are queried. Lookup answers are never
 cached or reused; walks may start from a cached root referral (see below), but
-parent-server lookups always walk live. AXFR is streamed to the database over TCP and stored in full.
+parent-server lookups always walk live. A walk looks up a nameserver's A and AAAA
+addresses at once on one of `GDO_TRACE_FAMILY_THREADS` (default 32) threads
+shared by the process; when all are busy it asks for them one after the other,
+so nested walks do not multiply threads. AXFR is streamed to the database over TCP and stored in full.
 
-The worker runs up to `EXPLORER_WORKER_SLOTS` (default 64) discoveries at once,
+The worker runs up to `EXPLORER_WORKER_SLOTS` (default 16) discoveries at once,
 each without a query or time cap (only the 512-record snapshot limit applies),
 and is woken by a PostgreSQL `NOTIFY` when a job is queued, with a 5-second
 fallback poll. Only the process holding the queue lock runs jobs; a standby

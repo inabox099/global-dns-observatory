@@ -25,6 +25,22 @@ def worker_concurrency() -> int:
     return value
 
 
+def queue_max_length() -> int:
+    """Message limit per broker queue; publishers wait while a queue is full. 0 is unlimited."""
+    value = int(os.environ.get("GDO_QUEUE_MAX_LENGTH", "100000"))
+    if value < 0:
+        raise ValueError("GDO_QUEUE_MAX_LENGTH must be 0 (unlimited) or more")
+    return value
+
+
+def ingestion_concurrency() -> int:
+    """Result events each ingestion instance stores in parallel, one database connection each."""
+    value = int(os.environ.get("GDO_INGESTION_CONCURRENCY", "8"))
+    if value < 1:
+        raise ValueError("GDO_INGESTION_CONCURRENCY must be at least 1")
+    return value
+
+
 @dataclass(frozen=True)
 class Settings:
     postgres_dsn: str

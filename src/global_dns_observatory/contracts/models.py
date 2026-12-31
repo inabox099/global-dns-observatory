@@ -93,6 +93,9 @@ class Task(Model):
     max_attempts: int | None = Field(default=None, ge=1, le=4096)
     # Root/TLD referral cache lifetime set by the operator: -1 never expires, 0 or absent disables it.
     referral_cache_seconds: int | None = Field(default=None, ge=-1)
+    # This worker's share of the operator's core DNS query rates (queries per second); 0 is unlimited.
+    query_rate_total: float | None = Field(default=None, ge=0)
+    query_rate_server: float | None = Field(default=None, ge=0)
     site_id: UUID = UUID("00000000-0000-0000-0000-000000000002")
     region: Literal["local"] = "local"
 

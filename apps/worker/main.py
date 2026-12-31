@@ -16,6 +16,7 @@ from global_dns_observatory.contracts.models import (
     Attempt, DNSContentResult, Event, Manifest, ProbeResult, RateLimitResult, RecursionResult, Task, TransferResult, now,
 )
 from global_dns_observatory.probes.dns_trace.adapter import Adapter, reachable_versions
+from global_dns_observatory.probes.pacing import pacer
 from global_dns_observatory.probes.dns_trace.referral_cache import configure
 from global_dns_observatory.probes.dns_trace.trace import Trace, root_addresses
 from global_dns_observatory.probes.dns_content import run_dns_content
@@ -206,7 +207,8 @@ async def serve() -> None:
 
             def on_attempt(attempt: Attempt) -> None:
                 event = Event.for_task(task, kind="attempt", attempt=attempt)
-                asyncio.run_coroutine_threadsafe(send(event), loop).result(timeout=25)
+                # No timeout: publish waits while the results queue is full, which paces the probe.
+                asyncio.run_coroutine_threadsafe(send(event), loop).result()
 
             remaining = (task.expires_at - now()).total_seconds()
             config = None
@@ -227,6 +229,8 @@ async def serve() -> None:
                     pass  # execute_probe denies with a not_run result
             # A trace runs until it finishes; the grant's expiry only bounds when it may start.
             deadline = math.inf if task.probe_type == "dns_trace" else time.monotonic() + max(0, remaining)
+            if task.query_rate_total is not None:
+                pacer("core").configure(task.query_rate_total, task.query_rate_server or 0)
             adapter = Adapter(deadline, budget,
                               callback=on_attempt if emit_attempts else None)
             try:
